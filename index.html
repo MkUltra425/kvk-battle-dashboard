@@ -171,35 +171,75 @@ function matchOption(value, options, fallback) {
   return options.find(o => o.toLowerCase() === v) || fallback;
 }
 
-function rowToMember(row) {
-  if (!row.name) return null;
-  return {
-    id: uid(),
-    name: row.name,
-    tc: matchOption(row.tc, TC_LEVELS, "TG1"),
-    available: matchOption(normalizeAvailability(row.available), AVAILABILITY_OPTS, "") || "",
-    role: matchOption(row.role, ROLES, "") || "",
-    alliance: row.alliance || "",
-    team: row.team || "",
-    kvkAlliance: row.kvkAlliance || "",
-    primaryTarget: matchOption(row.primaryTarget, PRIMARY_TARGETS, "Castle"),
-    notes: row.notes || "",
-  };
+// ── Name matching for the availability CSV import ─────────────────────────
+// In-game names use decorative look-alike letters (small caps, superscripts, IPA, Greek/Cyrillic).
+// foldName() turns them into plain a-z/0-9 so "ᴸᴬᴾ ˢᵁᴿᴳᴱᴼᴺ" matches "LAP SURGEON".
+const LOOKALIKE_GROUPS = {
+  a: "ɑɐαаᴀᵃᵄªаӑ", b: "ʙвᵇᵦβь", c: "ᴄсϲᶜς", d: "ᴅᵈԁđɗ", e: "ɛєеᴇᵉǝəεɘ", f: "ʄғᶠƒ", g: "ɢᵍɡǥ",
+  h: "ʜнᴴʰћһ", i: "ɩɪıіᵢⁱιї", j: "ᴊʲјʝ", k: "ᴋκкᵏ", l: "ʟᴸˡℓӏ", m: "ᴍмᵐ", n: "ɳɴηпᴺⁿήи",
+  o: "ᴏοоᵒσøօ0", p: "ᴘрρᵖ", q: "ԛᑫ", r: "ʀгᴿʳя", s: "ѕꜱˢ", t: "ᴛтτᵗŧ", u: "ʋυᴜᵘμцџ", v: "ᴠνᵛѵ",
+  w: "ᴡωшᵂʷщ", x: "хχˣ", y: "ʏуγʸў", z: "ᴢƶʐᶻ", 3: "з",
+};
+const LOOKALIKE = Object.fromEntries(Object.entries(LOOKALIKE_GROUPS).flatMap(([plain, chars]) => [...chars].filter(ch => ch !== plain).map(ch => [ch, plain])));
+// Thai letters used as Latin look-alikes in names (e.g. "คภยbis" for "anubis").
+Object.assign(LOOKALIKE, { "ค": "a", "ภ": "n", "ย": "u", "ร": "s", "ท": "n", "ฬ": "w", "г": "r" });
+function foldName(n) {
+  const s = String(n || "").normalize("NFKC").toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "");
+  let out = "";
+  for (const ch of s) { const m = LOOKALIKE[ch] || ch; if (/[\p{L}\p{N}]/u.test(m)) out += m; }
+  return out.normalize("NFC");
 }
-
-// Name matching for the CSV import: exact (case-insensitive) first, then letters/digits only,
-// then a unique prefix match so "LiLi" finds "LiLi KOR" (alliance tags and decorations).
-function nameKey(n) { return String(n || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""); }
-function findMembersByName(name, pool) {
-  const raw = String(name || "").trim().toLowerCase();
-  let hits = pool.filter(m => String(m.name).trim().toLowerCase() === raw);
-  if (hits.length) return hits;
-  const key = nameKey(name);
-  if (!key) return [];
-  hits = pool.filter(m => nameKey(m.name) === key);
-  if (hits.length) return hits;
-  if (key.length < 4) return [];
-  return pool.filter(m => { const k = nameKey(m.name); return k.length >= 4 && (k.startsWith(key) || key.startsWith(k)); });
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  const A = [...a], B = [...b];
+  let prev = Array.from({ length: B.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= A.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= B.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (A[i - 1] === B[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[B.length];
+}
+// Score how well a poll name matches a member name (1 = same).
+function nameScore(pollName, memberName) {
+  if (String(pollName).trim().toLowerCase() === String(memberName).trim().toLowerCase()) return 1;
+  const a = foldName(pollName), b = foldName(memberName);
+  if (!a || !b) return 0;
+  if (a === b) return 0.98;
+  const lenA = [...a].length, lenB = [...b].length;
+  // Alliance tags / decorations on one side only: "lili" vs "lilikor"
+  if (Math.min(lenA, lenB) >= 4 && (a.startsWith(b) || b.startsWith(a))) return 0.9 - 0.01 * Math.abs(lenA - lenB);
+  if (Math.min(lenA, lenB) >= 4 && (a.includes(b) || b.includes(a))) return 0.82 - 0.01 * Math.abs(lenA - lenB);
+  const whole = 1 - levenshtein(a, b) / Math.max(lenA, lenB);
+  // Typos plus a tag on one side only: compare the shorter name with the start of the longer one.
+  const [short, long] = lenA <= lenB ? [a, b] : [b, a];
+  const n = [...short].length;
+  const head = n >= 5 ? 0.9 * (1 - levenshtein(short, [...long].slice(0, n).join("")) / n) : 0;
+  return Math.max(0, whole, head);
+}
+// For each row: { row, best member or null, score, status: "exact" | "close" | "none", alternatives }
+function matchImportRows(rows, members) {
+  const pool = members.filter(m => m && typeof m === "object" && m.id != null && m.name);
+  const results = rows.map(row => {
+    const scored = pool.map(m => ({ m, score: nameScore(row.name, m.name) })).filter(x => x.score >= 0.6).sort((x, y) => y.score - x.score);
+    const [top, second] = scored;
+    let status = "none", best = null;
+    if (top) {
+      const clearWinner = !second || top.score - second.score >= 0.08;
+      if (top.score >= 0.98 && clearWinner) status = "exact";
+      else if (top.score >= 0.7 && clearWinner) status = "close";
+      if (status !== "none") best = top.m;
+    }
+    return { row, best, score: top ? top.score : 0, status, alternatives: scored.slice(0, 5).map(x => x.m) };
+  });
+  // Two poll names on the same member: keep the stronger one, send the other to review.
+  const byMember = {};
+  results.forEach(r => { if (r.best) (byMember[r.best.id] = byMember[r.best.id] || []).push(r); });
+  Object.values(byMember).forEach(list => {
+    if (list.length < 2) return;
+    list.sort((x, y) => y.score - x.score).slice(1).forEach(r => { r.best = null; r.status = "none"; });
+  });
+  return results;
 }
 
 const initMembers = [
@@ -364,9 +404,10 @@ function AddMemberButton({ onAdd, alliances }) {
 }
 
 // ── CSV Upload ───────────────────────────────────────────────────────────────
-function CsvUploadButton({ onImport }) {
+function CsvUploadButton({ members, onImport }) {
   const fileRef = useRef(null);
   const [status, setStatus] = useState(null);
+  const [review, setReview] = useState(null); // [{ row, status, score, alternatives, choice }]
 
   function handleFile(e) {
     const file = e.target.files[0];
@@ -375,12 +416,16 @@ function CsvUploadButton({ onImport }) {
     reader.onload = evt => {
       try {
         const rows = parseCSV(evt.target.result)
-          .filter(r => r.name)
+          .filter(r => r.name && r.name.trim())
           .map(r => ({ name: r.name.trim(), available: matchOption(normalizeAvailability(r.available), AVAILABILITY_OPTS, "") || "" }));
         if (!rows.length) { setStatus({ error: "No valid rows found (need a 'name' column)" }); return; }
-        const summary = onImport(rows);
-        if (summary) setStatus(summary);
-      } catch {
+        const order = { none: 0, close: 1, exact: 2 };
+        setStatus(null);
+        setReview(matchImportRows(rows, members)
+          .map(r => ({ ...r, choice: r.best ? String(r.best.id) : "" }))
+          .sort((x, y) => order[x.status] - order[y.status]));
+      } catch (err) {
+        console.error(err);
         setStatus({ error: "Could not parse that CSV" });
       }
     };
@@ -388,23 +433,87 @@ function CsvUploadButton({ onImport }) {
     e.target.value = "";
   }
 
+  function apply() {
+    const byId = Object.fromEntries(members.filter(m => m && m.id != null).map(m => [String(m.id), m]));
+    const picks = review.filter(r => r.choice && byId[r.choice] && r.row.available).map(r => ({ member: byId[r.choice], available: r.row.available }));
+    const summary = onImport(picks);
+    if (!summary) return;
+    summary.skipped = review.filter(r => !r.choice).map(r => r.row.name);
+    setStatus(summary);
+    setReview(null);
+  }
+
+  const sortedMembers = [...members].filter(m => m && m.id != null && m.name).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  const chosen = review ? review.map(r => r.choice).filter(Boolean) : [];
+  const dupChoice = new Set(chosen.filter((c, i) => chosen.indexOf(c) !== i));
+  const counts = review ? { exact: review.filter(r => r.status === "exact").length, close: review.filter(r => r.status === "close").length, none: review.filter(r => r.status === "none").length } : null;
+  const badge = { exact: [C.green, "Match"], close: [C.gold, "Check"], none: [C.red, "No match"] };
+
   return (
     <div style={{ display: "inline-flex", flexDirection: "column", gap: 4, verticalAlign: "top" }}>
       <input ref={fileRef} type="file" accept=".csv" onChange={handleFile} style={{ display: "none" }} />
-      <button onClick={() => fileRef.current?.click()} style={{ ...btnSt, background: C.blueDim, color: C.blue, padding: "7px 20px", fontWeight: 700, fontSize: 13, fontFamily: "'Roboto Condensed', 'Arial Narrow', sans-serif", letterSpacing: 0.5 }}>
+      <button onClick={() => fileRef.current?.click()} title="Upload a CSV with Name and Availability columns. Members are matched by name, and only their availability changes." style={{ ...btnSt, background: C.blueDim, color: C.blue, padding: "7px 20px", fontWeight: 700, fontSize: 13, fontFamily: "'Roboto Condensed', 'Arial Narrow', sans-serif", letterSpacing: 0.5 }}>
         ⇪ Upload Availability CSV
       </button>
       {status && (status.error
         ? <span style={{ fontSize: 10, color: C.red }}>{status.error}</span>
         : <div style={{ fontSize: 10, color: C.text, maxWidth: 340, lineHeight: 1.4 }}>
             <div style={{ color: C.green }}>Availability updated for {status.updated} member{status.updated === 1 ? "" : "s"}{status.unchanged ? ` · ${status.unchanged} already matched` : ""}</div>
-            {[["Not in member list", status.notFound], ["Locked (submitted on 1884kvk.com)", status.locked], ["More than one match", status.ambiguous], ["No valid availability", status.noAvailability]]
+            {[["Skipped (no member picked)", status.skipped || []], ["Locked (submitted on 1884kvk.com)", status.locked]]
               .filter(([, list]) => list.length)
               .map(([label, list]) => (
                 <div key={label} style={{ color: C.gold }}>{label} ({list.length}): <span style={{ color: C.textDim }}>{list.join(", ")}</span></div>
               ))}
             <button onClick={() => setStatus(null)} style={{ ...btnSt, padding: "1px 8px", fontSize: 10, marginTop: 2 }}>Dismiss</button>
           </div>
+      )}
+      {review && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "#0d1520", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 16, padding: 20, width: "min(760px, 100%)", maxHeight: "90vh", display: "flex", flexDirection: "column", boxShadow: "0 20px 60px rgba(0,0,0,0.6)" }}>
+            <div style={{ fontFamily: "'Bebas Neue'", fontSize: 22, color: C.accent, letterSpacing: 2 }}>REVIEW AVAILABILITY IMPORT</div>
+            <div style={{ fontSize: 12, color: C.textDim, margin: "4px 0 12px" }}>
+              {review.length} names · <span style={{ color: C.green }}>{counts.exact} matched</span> · <span style={{ color: C.gold }}>{counts.close} to check</span> · <span style={{ color: C.red }}>{counts.none} not found</span>. Only availability is changed. Pick the right member or leave it on "Skip".
+            </div>
+            <div style={{ overflowY: "auto", flex: 1, border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                <thead><tr style={{ color: C.textDim, textAlign: "left", position: "sticky", top: 0, background: "#0d1520" }}>
+                  <th style={{ padding: "6px 8px" }}>Poll name</th><th style={{ padding: "6px 8px" }}>Availability</th><th style={{ padding: "6px 8px" }}></th><th style={{ padding: "6px 8px" }}>Member</th><th style={{ padding: "6px 8px" }}>Now</th>
+                </tr></thead>
+                <tbody>
+                  {review.map((r, i) => {
+                    const m = r.choice ? sortedMembers.find(x => String(x.id) === r.choice) : null;
+                    const effective = r.choice ? (m && String(r.best?.id) === r.choice ? r.status : "close") : "none";
+                    const [col, label] = badge[effective];
+                    const alt = new Set(r.alternatives.map(a => String(a.id)));
+                    return (
+                      <tr key={i} style={{ borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                        <td style={{ padding: "5px 8px", color: C.text }}>{r.row.name}</td>
+                        <td style={{ padding: "5px 8px", color: availabilityColor(r.row.available) }}>{r.row.available || "—"}</td>
+                        <td style={{ padding: "5px 8px" }}><span style={{ color: col, fontSize: 10, fontWeight: 700 }}>{dupChoice.has(r.choice) ? "Picked twice" : label}</span></td>
+                        <td style={{ padding: "5px 8px" }}>
+                          <select value={r.choice} onChange={e => setReview(review.map((x, j) => j === i ? { ...x, choice: e.target.value } : x))}
+                            style={{ ...inputSt, padding: "3px 6px", fontSize: 12, width: 220, borderColor: dupChoice.has(r.choice) ? C.red : undefined }}>
+                            <option value="">— Skip —</option>
+                            {r.alternatives.length > 0 && <optgroup label="Suggestions">{r.alternatives.map(a => <option key={a.id} value={String(a.id)}>{a.name}</option>)}</optgroup>}
+                            <optgroup label="All members">{sortedMembers.filter(x => !alt.has(String(x.id))).map(x => <option key={x.id} value={String(x.id)}>{x.name}</option>)}</optgroup>
+                          </select>
+                        </td>
+                        <td style={{ padding: "5px 8px", color: C.textDim, fontSize: 11 }}>{m ? <>{m.available || "—"}{availabilityIsLocked(m) ? " 🔒" : ""}</> : ""}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div style={{ display: "flex", gap: 10, justifyContent: "flex-end", marginTop: 12, alignItems: "center" }}>
+              {dupChoice.size > 0 && <span style={{ fontSize: 11, color: C.red, marginRight: "auto" }}>A member is picked for more than one poll name.</span>}
+              <button onClick={() => setReview(null)} style={{ ...btnSt, padding: "7px 16px" }}>Cancel</button>
+              <button disabled={dupChoice.size > 0} onClick={apply} style={{ ...btnSt, padding: "7px 16px", background: C.accentDim, color: C.accent, fontWeight: 700, opacity: dupChoice.size ? 0.5 : 1 }}>
+                Update {review.filter(r => r.choice).length} members
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -2327,28 +2436,18 @@ function App() {
     });
     if (Object.keys(updates).length) db.ref().update(updates);
   }
-  // CSV import: match each row to an existing member by name and update ONLY availability.
-  // Never creates members, never touches other fields, and skips members whose availability
-  // was submitted on 1884kvk.com (locked). Returns a summary for the upload button.
-  function importMembers(rows) {
+  // Availability CSV import: picks were matched by name and reviewed in CsvUploadButton.
+  // Only `available` is written. Members are never created, and locked (1884kvk.com) ones are skipped.
+  function importMembers(picks) {
     if (!requireEdit()) return null;
-    const summary = { updated: 0, unchanged: 0, locked: [], notFound: [], ambiguous: [], noAvailability: [] };
-    const pool = members.filter(m => m && typeof m === "object" && m.id != null && m.name);
-    const claimed = new Set();
-    rows.forEach(row => {
-      if (!row.available) { summary.noAvailability.push(row.name); return; }
-      const hits = findMembersByName(row.name, pool);
-      if (hits.length === 0) { summary.notFound.push(row.name); return; }
-      if (hits.length > 1) { summary.ambiguous.push(`${row.name} (${hits.map(h => h.name).join(" / ")})`); return; }
-      const m = hits[0];
-      if (claimed.has(m.id)) { summary.ambiguous.push(`${row.name} (listed twice for ${m.name})`); return; }
-      claimed.add(m.id);
+    const summary = { updated: 0, unchanged: 0, locked: [] };
+    picks.forEach(({ member: m, available }) => {
       if (availabilityIsLocked(m)) { summary.locked.push(m.name); return; }
-      if (normalizeAvailability(m.available) === row.available) { summary.unchanged++; return; }
+      if (normalizeAvailability(m.available) === available) { summary.unchanged++; return; }
       summary.updated++;
       db.ref(`members/${m.id}`).transaction(current => {
         if (!current || availabilityIsLocked(current)) return;
-        return { ...current, available: row.available };
+        return { ...current, available };
       }).catch(err => { console.error("Availability import failed", err); alert(`Availability for ${m.name} could not be saved. Please try again.`); });
     });
     return summary;
@@ -2890,7 +2989,7 @@ function App() {
               <button onClick={loadPowerSnapshot} disabled={powerSyncing} title={`Fetched ${MEMBER_POWER_SNAPSHOT.fetched_at}`} style={{ ...btnSt, padding: "7px 16px", color: C.green, fontWeight: 700 }}>Load Power Snapshot</button>
               <button onClick={() => pullJeabslistPower()} disabled={powerSyncing} title="Pull the latest Kingdom 1884 power boards from jeabslist" style={{ ...btnSt, padding: "7px 16px", color: C.gold, fontWeight: 700 }}>{powerSyncing ? "Pulling…" : "⇩ Pull from jeabslist"}</button>
               <button onClick={refreshMemberPower} disabled={powerSyncing} style={{ ...btnSt, padding: "7px 16px", color: C.blue, fontWeight: 700 }}>{powerSyncing ? "Refreshing Power…" : "↻ Refresh Power"}</button>
-              <CsvUploadButton onImport={importMembers} />
+              <CsvUploadButton members={members} onImport={importMembers} />
               <AllianceManager alliances={alliances} onAdd={addAlliance} onRemove={removeAlliance} onColorChange={updateAllianceColor} />
               <KvkAllianceManager kvkAlliances={kvkAlliances} onAdd={addKvkAlliance} onRemove={removeKvkAlliance} onColorChange={updateKvkAllianceColor} />
               <button onClick={clearAllMembers} style={{ ...btnSt, background: "rgba(248,113,113,0.15)", color: C.red, padding: "7px 20px", fontWeight: 700, fontSize: 13, fontFamily: "'Roboto Condensed','Arial Narrow',sans-serif", letterSpacing: 0.5, border: `1px solid ${C.red}33` }}>
