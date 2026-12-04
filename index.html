@@ -523,7 +523,7 @@ function MemberRow({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
   const targetColor = { Castle: C.accent, "Turret (N)": "#20d0d0", "Turret (E)": "#c060ff", "Turret (S)": "#ff8040", "Turret (W)": "#40c080" }[m.primaryTarget] || C.textDim;
   return (
     <tr onMouseEnter={e => e.currentTarget.style.background = "#1a2a3a22"} onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
-      <td style={{ ...td, position: "sticky", left: 0, zIndex: 2, background: "#19202e", minWidth: 210, width: 210, boxShadow: "2px 0 5px #0003" }}><span title={m.name} style={{display:"block",fontWeight:700,minWidth:185,padding:"4px 6px",overflowWrap:"anywhere"}}>{m.name}</span></td>
+      <td style={{ ...td, position: "sticky", left: 0, zIndex: 2, background: "#19202e", minWidth: 210, width: 210, boxShadow: "2px 0 5px #0003" }}><span title={m.name} style={{display:"block",fontWeight:700,minWidth:185,padding:"4px 6px",overflowWrap:"anywhere"}}>{m.name}<T11Badge m={m} /></span></td>
       <td style={td}>
         <span style={{color:allianceColor(m.alliance),fontWeight:700,padding:"4px 6px"}}>{m.alliance || "—"}</span>
       </td>
@@ -722,6 +722,27 @@ const RALLY_SCORE_INFO = "Estimated equipment/research index, not damage or win 
 let _powerBoards = MEMBER_POWER_SNAPSHOT.boards;
 const JEABSLIST_BOARDS = { single_hero: 7, hero_total: 8, hero_no_equip: 12, hero_equip: 13, gov_gear: 14, gov_charm: 15, pet_power: 16, research_power: 11 };
 const JEABSLIST_TOKEN_KEY = "jeabslistApiToken";
+// Highest troop tier jeabslist has seen on the map per type (classes[].type 1 Infantry, 2 Cavalry, 3 Archer).
+const TROOP_TYPES = [["infantry", "Infantry", "Inf"], ["cavalry", "Cavalry", "Cav"], ["archer", "Archer", "Arc"]];
+function parseTroopsUnlocked(t) {
+  if (!t || !Array.isArray(t.classes)) return null;
+  const out = { observedAt: t.observed_at || null };
+  t.classes.forEach(c => {
+    const key = (TROOP_TYPES[Number(c.type) - 1] || [])[0];
+    if (!key || !Number.isFinite(Number(c.tier))) return;
+    out[key] = { tier: Number(c.tier), tg: Number.isFinite(Number(c.tg)) && c.tg !== null ? Number(c.tg) : null, observedAt: c.observed_at || null };
+  });
+  return TROOP_TYPES.some(([k]) => out[k]) ? out : null;
+}
+const t11Types = m => TROOP_TYPES.filter(([k]) => (m?.troopsUnlocked?.[k]?.tier || 0) >= 11);
+function T11Badge({ m }) {
+  const types = t11Types(m);
+  if (!types.length) return null;
+  const t = m.troopsUnlocked;
+  const lines = TROOP_TYPES.filter(([k]) => t[k]).map(([k, label]) => `${label}: T${t[k].tier}${t[k].tg !== null ? ` (TG${t[k].tg})` : ""}`);
+  const title = `T11 seen on the map (jeabslist)\n${lines.join("\n")}${t.observedAt ? `\nLast seen ${new Date(t.observedAt).toLocaleString()}` : ""}\nTypes shown as T10 may be unlocked but not yet marched.`;
+  return <span title={title} style={{ display: "inline-flex", alignItems: "center", gap: 4, marginLeft: 6, padding: "1px 6px", borderRadius: 5, background: C.gold + "22", border: `1px solid ${C.gold}66`, color: C.gold, fontSize: 10, fontWeight: 800, letterSpacing: 0.3, whiteSpace: "nowrap", verticalAlign: "middle", cursor: "help" }}>T11<span style={{ fontWeight: 600, opacity: 0.85 }}>{types.map(x => x[2]).join("·")}</span></span>;
+}
 function rallyScoreCoverage(member) {
   return Object.keys(RALLY_WEIGHTS).filter(field => {
     const raw = member[field];
@@ -861,7 +882,7 @@ function MemberCard({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
       <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px", cursor: "pointer" }}
         onClick={() => setExpanded(e => !e)}>
         <div style={{ width: 6, height: 6, borderRadius: "50%", background: availColor, flexShrink: 0, boxShadow: `0 0 4px ${availColor}` }} />
-        <span style={{ fontSize: 13, fontWeight: 700, color: C.text, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}</span>
+        <span style={{ fontSize: 13, fontWeight: 700, color: C.text, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}<T11Badge m={m} /></span>
         <span style={{ fontSize: 11, color: C.accent, fontWeight: 700, flexShrink: 0 }}>{m.tc}</span>
         {m.kvkAlliance ? <span style={{ fontSize: 11, color: kvkAlliances.find(a => a.name === m.kvkAlliance)?.color || C.textDim, fontWeight: 700, flexShrink: 0 }}>{m.kvkAlliance}</span> : null}
         <span style={{ fontSize: 10, color: roleColor(m.role), fontWeight: 700, flexShrink: 0 }}>{m.role === "Rally Leader" ? "Leader" : "Joiner"}</span>
@@ -2533,7 +2554,27 @@ function App() {
         updates[`members/${m.id}/powerUpdatedAt`] = fetchedAt || pulledAt;
       }
       await db.ref().update(updates);
-      setPowerSyncMsg(`Pulled from jeabslist: ${matched} power values for ${players} members. Boards fetched ${new Date(fetchedAt || pulledAt).toLocaleString()}. — means outside the Kingdom 1884 top 100 for that category.`);
+      const powerMsg = `Pulled from jeabslist: ${matched} power values for ${players} members. Boards fetched ${new Date(fetchedAt || pulledAt).toLocaleString()}. — means outside the Kingdom 1884 top 100 for that category.`;
+      // Troop tiers: one profile read per member, paced under jeabslist's 100 requests/minute limit.
+      const roster = members.map(m => [m, m.governorId || (/^\d{7,10}$/.test(String(m.id)) ? m.id : null)]).filter(([, id]) => id);
+      const troopUpdates = {};
+      let read = 0, t11 = 0, failed = 0;
+      for (const [m, id] of roster) {
+        setPowerSyncMsg(`${powerMsg} Checking troop tiers… ${read + failed + 1}/${roster.length}`);
+        await new Promise(r => setTimeout(r, 650));
+        let response = await fetch(`https://jeabslist.com/api/v1/players/${id}?cached=1`, { headers: { Authorization: "Bearer " + token }, cache: "no-store" }).catch(() => null);
+        if (response && response.status === 429) {
+          await new Promise(r => setTimeout(r, (Number(response.headers.get("Retry-After")) || 30) * 1000));
+          response = await fetch(`https://jeabslist.com/api/v1/players/${id}?cached=1`, { headers: { Authorization: "Bearer " + token }, cache: "no-store" }).catch(() => null);
+        }
+        if (!response || !response.ok) { failed++; continue; }
+        const troops = parseTroopsUnlocked((await response.json().catch(() => ({}))).troops_unlocked);
+        troopUpdates[`members/${m.id}/troopsUnlocked`] = troops;
+        read++;
+        if (troops && TROOP_TYPES.some(([k]) => (troops[k]?.tier || 0) >= 11)) t11++;
+      }
+      if (Object.keys(troopUpdates).length) await db.ref().update(troopUpdates);
+      setPowerSyncMsg(`${powerMsg} Troop tiers read for ${read} members: ${t11} with T11 seen${failed ? `, ${failed} could not be read` : ""}.`);
     } catch (e) {
       setPowerSyncMsg((e.message === "Failed to fetch" ? "Could not reach jeabslist. Check your connection and retry." : e.message) + " Nothing was saved.");
     } finally { setPowerSyncing(false); }
