@@ -102,7 +102,16 @@ const glassDeep = (extra = {}) => ({
   ...extra,
 });
 
-const AVAILABILITY_OPTS = ["Full", "1st Half", "2nd Half", "On/Off", "None", ""];
+const AVAILABILITY_OPTS = ["Full", "1st Half", "2nd Half", "On/Off - Start", "On/Off - After Start", "None", ""];
+// Older saves used a single "On/Off" option. It is read as "On/Off - After Start" (not counted on for the start).
+const LEGACY_AVAILABILITY = { "on/off": "On/Off - After Start" };
+const normalizeAvailability = v => {
+  if (v == null) return "";
+  const t = String(v).trim();
+  return LEGACY_AVAILABILITY[t.toLowerCase()] || AVAILABILITY_OPTS.find(o => o.toLowerCase() === t.toLowerCase()) || t;
+};
+const AVAILABILITY_COLORS = { Full: C.green, "1st Half": C.blue, "2nd Half": C.gold, "On/Off - Start": "#ff8040", "On/Off - After Start": C.red };
+const availabilityColor = v => AVAILABILITY_COLORS[normalizeAvailability(v)] || C.textDim;
 const PRIMARY_TARGETS = ["Castle", "Turret (N)", "Turret (E)", "Turret (S)", "Turret (W)", "None"];
 const TC_LEVELS = ["28","29","30","TG1","TG2","TG3","TG4","TG5","TG6","TG7","TG8"];
 const ROLES = ["Rally Leader", "Rally Joiner", ""];
@@ -168,7 +177,7 @@ function rowToMember(row) {
     id: uid(),
     name: row.name,
     tc: matchOption(row.tc, TC_LEVELS, "TG1"),
-    available: matchOption(row.available, AVAILABILITY_OPTS, "") || "",
+    available: matchOption(normalizeAvailability(row.available), AVAILABILITY_OPTS, "") || "",
     role: matchOption(row.role, ROLES, "") || "",
     alliance: row.alliance || "",
     team: row.team || "",
@@ -510,7 +519,7 @@ function KvkAllianceManager({ kvkAlliances, onAdd, onRemove, onColorChange }) {
 function MemberRow({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
   const td = { padding: "8px 10px", fontSize: 13, color: C.text, borderBottom: `1px solid ${C.panelBorder}`, fontFamily: "'Roboto Condensed','Arial Narrow',sans-serif", letterSpacing: 0.2 };
   const f = (k, v) => onUpdate(m.id, k, v);
-  const availColor = { Full: C.green, "1st Half": C.blue, "2nd Half": C.gold, "On/Off": C.red }[m.available] || C.textDim;
+  const availColor = availabilityColor(m.available);
   const targetColor = { Castle: C.accent, "Turret (N)": "#20d0d0", "Turret (E)": "#c060ff", "Turret (S)": "#ff8040", "Turret (W)": "#40c080" }[m.primaryTarget] || C.textDim;
   return (
     <tr onMouseEnter={e => e.currentTarget.style.background = "#1a2a3a22"} onMouseLeave={e => e.currentTarget.style.background = "transparent"}>
@@ -784,7 +793,7 @@ function memberFilterColor(field, value) {
   if (field === "kvkAlliance") return kvkAllianceColor(value);
   if (field === "tc") return C.accent;
   if (field === "role") return roleColor(value);
-  if (field === "available") return ({ Full: C.green, "1st Half": C.blue, "2nd Half": C.gold, "On/Off": C.red })[value] || C.textDim;
+  if (field === "available") return availabilityColor(value);
   if (field === "primaryTarget") return ({ Castle: C.accent, "Turret (N)": "#20d0d0", "Turret (E)": "#c060ff", "Turret (S)": "#ff8040", "Turret (W)": "#40c080" })[value] || C.textDim;
   return C.text;
 }
@@ -839,7 +848,7 @@ function MemberColumnFilter({ field, label, members, selected, onChange, showLab
 function MemberCard({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
   const [expanded, setExpanded] = useState(false);
   const f = (k, v) => onUpdate(m.id, k, v);
-  const availColor = { Full: C.green, "1st Half": C.blue, "2nd Half": C.gold, "On/Off": C.red }[m.available] || C.textDim;
+  const availColor = availabilityColor(m.available);
   const targetColor = { Castle: C.accent, "Turret (N)": "#20d0d0", "Turret (E)": "#c084fc", "Turret (S)": "#ff8040", "Turret (W)": "#40c080" }[m.primaryTarget] || C.textDim;
 
   return (
@@ -1254,7 +1263,8 @@ function MemberSummary({ members, alliances, kvkAlliances }) {
     { label: "Full",     color: C.green,  count: members.filter(m => m.available === "Full").length },
     { label: "1st Half", color: C.blue,   count: members.filter(m => m.available === "1st Half").length },
     { label: "2nd Half", color: C.gold,   count: members.filter(m => m.available === "2nd Half").length },
-    { label: "On/Off",   color: "#ff8040", count: members.filter(m => m.available === "On/Off").length },
+    { label: "On/Off - Start",       color: AVAILABILITY_COLORS["On/Off - Start"],       count: members.filter(m => m.available === "On/Off - Start").length },
+    { label: "On/Off - After Start", color: AVAILABILITY_COLORS["On/Off - After Start"], count: members.filter(m => m.available === "On/Off - After Start").length },
     { label: "None",     color: C.textDim, count: members.filter(m => m.available === "None").length },
   ].filter(g => g.count > 0);
 
@@ -1565,7 +1575,7 @@ function CastleMap({ members, assignments, setAssignments, isMobile, viewportWid
   members.forEach(m => { targetCounts[m.primaryTarget] = (targetCounts[m.primaryTarget] || 0) + 1; });
   const assignedMemberIds = new Set(Object.values(assignments).filter(a => a.type === "friendly" && !a.placeholder && a.member).map(a => a.member.id));
   const unassignedMembers = members.filter(m => !assignedMemberIds.has(m.id)).sort((a, b) => a.name.localeCompare(b.name));
-  const availColorMap = { Full: C.green, "1st Half": C.blue, "2nd Half": C.gold, "On/Off": C.red };
+  const availColorMap = AVAILABILITY_COLORS;
   const targetColorMap = { Castle: C.accent, "Turret (N)": "#20d0d0", "Turret (E)": "#c060ff", "Turret (S)": "#ff8040", "Turret (W)": "#40c080" };
 
 
@@ -2175,7 +2185,7 @@ function App() {
   useEffect(() => {
     const membersHandler = snap => {
       const data = snap.val();
-      if (data) { setMembers(Object.values(data)); }
+      if (data) { setMembers(Object.values(data).map(m => m && typeof m === "object" ? { ...m, available: normalizeAvailability(m.available) } : m)); }
       else { const seed = {}; initMembers.forEach(m => { seed[m.id] = m; }); db.ref("members").set(seed); }
       setLoading(false);
     };
@@ -2703,7 +2713,7 @@ function App() {
               {[
                 { title: "AVAILABILITY", content: <>
                   {availDist.map(({ label, value }) => {
-                    const col = { Full: C.green, "1st Half": C.blue, "2nd Half": C.gold, "On/Off": C.red }[label] || C.textDim;
+                    const col = availabilityColor(label);
                     return <MiniBar key={label} label={label} value={value} max={members.length} color={col} />;
                   })}
                 </> },
