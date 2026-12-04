@@ -187,6 +187,21 @@ function rowToMember(row) {
   };
 }
 
+// Name matching for the CSV import: exact (case-insensitive) first, then letters/digits only,
+// then a unique prefix match so "LiLi" finds "LiLi KOR" (alliance tags and decorations).
+function nameKey(n) { return String(n || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""); }
+function findMembersByName(name, pool) {
+  const raw = String(name || "").trim().toLowerCase();
+  let hits = pool.filter(m => String(m.name).trim().toLowerCase() === raw);
+  if (hits.length) return hits;
+  const key = nameKey(name);
+  if (!key) return [];
+  hits = pool.filter(m => nameKey(m.name) === key);
+  if (hits.length) return hits;
+  if (key.length < 4) return [];
+  return pool.filter(m => { const k = nameKey(m.name); return k.length >= 4 && (k.startsWith(key) || key.startsWith(k)); });
+}
+
 const initMembers = [
   { id: 1, name: "IronWolf", tc: "TG8", available: "Full", role: "Rally Leader", alliance: "LOR", team: "", primaryTarget: "Castle", notes: "Main rally commander" },
   { id: 2, name: "ShadowBlade", tc: "TG7", available: "Full", role: "Rally Joiner", alliance: "LOR", team: "", primaryTarget: "Turret (N)", notes: "" },
@@ -359,12 +374,14 @@ function CsvUploadButton({ onImport }) {
     const reader = new FileReader();
     reader.onload = evt => {
       try {
-        const rows = parseCSV(evt.target.result);
-        const newMembers = rows.map(rowToMember).filter(Boolean);
-        if (newMembers.length) { onImport(newMembers); setStatus({ count: newMembers.length }); }
-        else setStatus({ count: 0, error: "No valid rows found (need a 'name' column)" });
+        const rows = parseCSV(evt.target.result)
+          .filter(r => r.name)
+          .map(r => ({ name: r.name.trim(), available: matchOption(normalizeAvailability(r.available), AVAILABILITY_OPTS, "") || "" }));
+        if (!rows.length) { setStatus({ error: "No valid rows found (need a 'name' column)" }); return; }
+        const summary = onImport(rows);
+        if (summary) setStatus(summary);
       } catch {
-        setStatus({ count: 0, error: "Could not parse that CSV" });
+        setStatus({ error: "Could not parse that CSV" });
       }
     };
     reader.readAsText(file);
@@ -375,12 +392,19 @@ function CsvUploadButton({ onImport }) {
     <div style={{ display: "inline-flex", flexDirection: "column", gap: 4, verticalAlign: "top" }}>
       <input ref={fileRef} type="file" accept=".csv" onChange={handleFile} style={{ display: "none" }} />
       <button onClick={() => fileRef.current?.click()} style={{ ...btnSt, background: C.blueDim, color: C.blue, padding: "7px 20px", fontWeight: 700, fontSize: 13, fontFamily: "'Roboto Condensed', 'Arial Narrow', sans-serif", letterSpacing: 0.5 }}>
-        ⇪ Upload CSV
+        ⇪ Upload Availability CSV
       </button>
-      {status && (
-        <span style={{ fontSize: 10, color: status.error ? C.red : C.green }}>
-          {status.error || `Imported ${status.count} member${status.count === 1 ? "" : "s"}`}
-        </span>
+      {status && (status.error
+        ? <span style={{ fontSize: 10, color: C.red }}>{status.error}</span>
+        : <div style={{ fontSize: 10, color: C.text, maxWidth: 340, lineHeight: 1.4 }}>
+            <div style={{ color: C.green }}>Availability updated for {status.updated} member{status.updated === 1 ? "" : "s"}{status.unchanged ? ` · ${status.unchanged} already matched` : ""}</div>
+            {[["Not in member list", status.notFound], ["Locked (submitted on 1884kvk.com)", status.locked], ["More than one match", status.ambiguous], ["No valid availability", status.noAvailability]]
+              .filter(([, list]) => list.length)
+              .map(([label, list]) => (
+                <div key={label} style={{ color: C.gold }}>{label} ({list.length}): <span style={{ color: C.textDim }}>{list.join(", ")}</span></div>
+              ))}
+            <button onClick={() => setStatus(null)} style={{ ...btnSt, padding: "1px 8px", fontSize: 10, marginTop: 2 }}>Dismiss</button>
+          </div>
       )}
     </div>
   );
@@ -2303,26 +2327,31 @@ function App() {
     });
     if (Object.keys(updates).length) db.ref().update(updates);
   }
-  function importMembers(newOnes) {
-    if (!requireEdit()) return;
-    newOnes.forEach(m => {
+  // CSV import: match each row to an existing member by name and update ONLY availability.
+  // Never creates members, never touches other fields, and skips members whose availability
+  // was submitted on 1884kvk.com (locked). Returns a summary for the upload button.
+  function importMembers(rows) {
+    if (!requireEdit()) return null;
+    const summary = { updated: 0, unchanged: 0, locked: [], notFound: [], ambiguous: [], noAvailability: [] };
+    const pool = members.filter(m => m && typeof m === "object" && m.id != null && m.name);
+    const claimed = new Set();
+    rows.forEach(row => {
+      if (!row.available) { summary.noAvailability.push(row.name); return; }
+      const hits = findMembersByName(row.name, pool);
+      if (hits.length === 0) { summary.notFound.push(row.name); return; }
+      if (hits.length > 1) { summary.ambiguous.push(`${row.name} (${hits.map(h => h.name).join(" / ")})`); return; }
+      const m = hits[0];
+      if (claimed.has(m.id)) { summary.ambiguous.push(`${row.name} (listed twice for ${m.name})`); return; }
+      claimed.add(m.id);
+      if (availabilityIsLocked(m)) { summary.locked.push(m.name); return; }
+      if (normalizeAvailability(m.available) === row.available) { summary.unchanged++; return; }
+      summary.updated++;
       db.ref(`members/${m.id}`).transaction(current => {
-        const next = {...current,...m};
-        if (availabilityIsLocked(current)) {
-          ["available","availabilityLocked","availabilitySource","availabilitySubmittedAt","availabilitySubmittedValue"].forEach(field => {
-            if (Object.prototype.hasOwnProperty.call(current,field)) next[field]=current[field];
-            else delete next[field];
-          });
-        }
-        return next;
-      }).catch(err => {console.error("Member import failed",err);alert("A member could not be imported. Please try again.");});
+        if (!current || availabilityIsLocked(current)) return;
+        return { ...current, available: row.available };
+      }).catch(err => { console.error("Availability import failed", err); alert(`Availability for ${m.name} could not be saved. Please try again.`); });
     });
-    const known = new Set(alliances.map(a => a.name));
-    const additions = [];
-    newOnes.forEach(m => {
-      if (m.alliance && !known.has(m.alliance)) { additions.push({ name: m.alliance, color: randomAllianceColor() }); known.add(m.alliance); }
-    });
-    if (additions.length) db.ref("alliances").set([...alliances, ...additions]);
+    return summary;
   }
 
   function fbSetAssignments(updaterOrValue) {
