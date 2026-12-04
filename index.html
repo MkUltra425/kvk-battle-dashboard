@@ -44,7 +44,7 @@
 <body>
   <div id="root"></div>
   <script type="text/babel">
-const { useState, useEffect, useRef } = React;
+const { useState, useEffect, useRef, useContext, useMemo } = React;
 
 // ── Firebase (compat CDN) ─────────────────────────────────────────────────
 firebase.initializeApp({
@@ -1098,289 +1098,285 @@ function MemberCard({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
 }
 
 // ── Battle Guide ──────────────────────────────────────────────────────────
-function HeroSlot({ image, color, name, onUpload, onRemove }) {
+// ── Battle Guide config ────────────────────────────────────────────────────
+// Hero lineups, troop ratios, skill stats and checklist text live here.
+// For a new hero generation, edit these objects; the components below only render them.
+// Ratios are always Infantry / Cavalry / Archer and must total 100.
+
+const TROOP_TYPES_GUIDE = {
+  inf: { label: "Infantry", short: "Inf", icon: "🛡️", color: "#60a5fa" },
+  cav: { label: "Cavalry",  short: "Cav", icon: "🐎", color: "#fbbf24" },
+  arc: { label: "Archer",   short: "Arc", icon: "🏹", color: "#f472b6" },
+};
+const TROOP_ORDER = ["inf", "cav", "arc"];
+
+const GUIDE_RATIOS = {
+  rally:    { inf: 50, cav: 10, arc: 40 },
+  garrison: { inf: 60, cav: 40, arc: 0 },
+};
+const GUIDE_HEROES = {
+  Amadeus: "inf", Alcar: "inf",
+  Petra: "cav", Margot: "cav", Hilde: "cav", Chenko: "cav", Gordon: "cav",
+  Rosa: "arc", Marlin: "arc", Saul: "arc", Amane: "arc", Yeonwoo: "arc",
+};
+const heroColor = name => GUIDE_HEROES[name] ? TROOP_TYPES_GUIDE[GUIDE_HEROES[name]].color : C.accent;
+
+// First Expedition skill at Lv5 (source: kingshotoptimizer.com hero pages). Only this skill counts for joiners.
+const JOINER_SKILLS = {
+  Amane:   { skill: "Tri-Phalanx",        stat: "+25% Attack" },
+  Margot:  { skill: "Warbringer",         stat: "+25% Attack" },
+  Chenko:  { skill: "Stand of Arms",      stat: "+25% Lethality" },
+  Yeonwoo: { skill: "On Guard",           stat: "+25% Lethality" },
+  Amadeus: { skill: "Battle Ready",       stat: "+25% Lethality" },
+  Saul:    { skill: "Taskforce Training", stat: "+10% Def · +15% HP" },
+  Hilde:   { skill: "Noble Path",         stat: "+15% Atk · +10% Def" },
+  Gordon:  { skill: "Super Nutrients",    stat: "+25% Health" },
+};
+
+// Portraits uploaded before this layout were stored per section slot. Keep reading them.
+const LEGACY_PORTRAIT_SLOTS = {
+  joinRally: ["Chenko", "Amane", "Yeonwoo", "Margot", "Hilde"],
+  garrison:  ["Gordon", "Saul", "Hilde"],
+};
+
+const BATTLE_PREP = {
+  protection: [
+    "Activate your shield before 10:00 UTC if you are not taking part.",
+    "Recall gathering troops from resource tiles.",
+    "Empty your infirmary before battle.",
+  ],
+  formations: [
+    { title: "Rally Join", heroes: [{ name: "Amane", label: "Attack" }, { name: "Chenko", label: "Lethality" }], ratio: "rally" },
+    { title: "Garrison Support", heroes: [{ name: "Saul" }, { name: "Hilde" }], ratio: "garrison", note: "No archers." },
+  ],
+  formationsNote: "Use Gordon for garrison only if neither your Saul nor your Hilde has a Lv5 first skill.",
+  formationsReminder: "Always use the hero and ratio your rally or garrison leader asks for.",
+  buffs: [
+    { heading: "All players:", details: ["Activate at least a +10% Troop Capacity buff."] },
+    { heading: "Rally and garrison leaders:", details: ["Activate all available +20% combat buffs.", "Activate relevant Pet Skills."] },
+  ],
+  buffsNote: "Joiners' combat buffs do not improve the rally's combat stats. Only the leader's count.",
+};
+
+Object.entries(GUIDE_RATIOS).forEach(([k, r]) => {
+  const sum = TROOP_ORDER.reduce((a, t) => a + r[t], 0);
+  if (sum !== 100) console.error(`Battle guide ratio "${k}" totals ${sum}%, not 100%`);
+});
+
+const BATTLE_GUIDE_CSS = `
+.bg4-short{display:none}
+.bg4-forms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.bg4-split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.bg4-ratio-num{font-size:30px}
+.bg4-ratio-num.lg{font-size:38px}
+.bg4-portrait-btn{background:none;border:0;padding:0;cursor:pointer;font:inherit;color:inherit}
+.bg4-portrait-btn:focus-visible{outline:2px solid #a78bfa;outline-offset:3px;border-radius:12px}
+@media (max-width:760px){
+  .bg4-forms{grid-template-columns:minmax(0,1fr)}.bg4-note-empty{display:none}
+  .bg4-forms .bg4-long{display:none}.bg4-forms .bg4-short{display:inline}
+}
+@media (max-width:560px){.bg4-split{grid-template-columns:minmax(0,1fr)}.bg4-ratio-num{font-size:26px}.bg4-ratio-num.lg{font-size:32px}}
+`;
+
+// ── Battle Guide components ────────────────────────────────────────────────
+
+const HeroPortraitContext = React.createContext({ portraits: {}, editMode: false, upload: () => {}, remove: () => {} });
+
+function heroInitials(name) { return name.slice(0, 2).toUpperCase(); }
+
+function HeroPortrait({ name, size = 44, caption, sub, color }) {
+  const { portraits, editMode, upload, remove } = useContext(HeroPortraitContext);
   const inputRef = useRef(null);
-  const [hovered, setHovered] = useState(false);
+  const tint = color || heroColor(name);
+  const image = portraits[name];
+  const box = {
+    width: size, height: size, borderRadius: Math.round(size * 0.22), display: "block", boxSizing: "border-box",
+    border: `2px ${editMode && !image ? "dashed" : "solid"} ${tint}99`,
+    background: `linear-gradient(135deg, ${tint}40, ${tint}14)`,
+  };
+  const face = image
+    ? <img src={image} alt={name} width={size} height={size} style={{ ...box, objectFit: "cover" }} />
+    : <span aria-hidden="true" className="notranslate" translate="no" style={{
+        ...box, display: "flex", alignItems: "center", justifyContent: "center",
+        color: tint, fontWeight: 800, fontSize: Math.round(size * 0.32), fontFamily: "'Roboto Condensed', sans-serif",
+      }}>{heroInitials(name)}</span>;
+  const badge = { position: "absolute", width: 18, height: 18, borderRadius: "50%", border: "2px solid #0a0f1e", color: "white", fontSize: 10, fontWeight: 800, lineHeight: 1, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" };
   return (
-    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 5 }}>
-      <input ref={inputRef} type="file" accept="image/*" style={{ display: "none" }}
-        onChange={e => { onUpload(e.target.files[0]); e.target.value = ""; }} />
-      <div style={{ position: "relative", width: 44, height: 44 }}
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}>
-        {image ? (
-          <>
-            <img src={image} alt={name} style={{ width: 44, height: 44, borderRadius: 10, objectFit: "cover", border: `2px solid ${color}88`, display: "block", cursor: "pointer" }}
-              onClick={() => inputRef.current?.click()} />
-            {hovered && (
-              <button onClick={onRemove} style={{
-                position: "absolute", top: -5, right: -5, width: 16, height: 16,
-                borderRadius: "50%", background: C.red, border: "none",
-                color: "white", fontSize: 9, cursor: "pointer", lineHeight: 1,
-                display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
-              }}>✕</button>
-            )}
-          </>
-        ) : (
-          <button onClick={() => inputRef.current?.click()} style={{
-            width: 44, height: 44, borderRadius: 10,
-            background: `linear-gradient(135deg, ${color}33, ${color}18)`,
-            border: `2px dashed ${color}66`,
-            cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: 20, color, fontWeight: 300, lineHeight: 1, padding: 0,
-          }}>+</button>
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, minWidth: 0, width: Math.max(size + 8, 52) }}>
+      <div style={{ position: "relative" }}>
+        <input ref={inputRef} type="file" accept="image/png,image/webp,image/jpeg,image/*" style={{ display: "none" }}
+          onChange={e => { upload(name, e.target.files[0]); e.target.value = ""; }} />
+        <button type="button" className="bg4-portrait-btn"
+          title={editMode ? `Upload a PNG for ${name}` : name}
+          aria-label={editMode ? `Upload ${name} portrait` : `${name}${image ? "" : " (no portrait yet)"}`}
+          onClick={() => { if (editMode) inputRef.current?.click(); }}
+          style={{ cursor: editMode ? "pointer" : "default" }}>{face}</button>
+        {editMode && !image && <span aria-hidden="true" style={{ ...badge, right: -6, bottom: -6, background: C.accent, pointerEvents: "none" }}>+</span>}
+        {editMode && image && (
+          <button type="button" aria-label={`Remove ${name} portrait`} onClick={() => remove(name)} style={{ ...badge, top: -6, right: -6, background: C.red }}>✕</button>
         )}
       </div>
-      <span style={{ fontSize: 10, color, fontWeight: 700, fontFamily: "'Roboto Condensed', sans-serif" }}>{name}</span>
+      <span className="notranslate" translate="no" style={{ fontSize: size >= 48 ? 13 : 11, color: C.text, fontWeight: 700, fontFamily: "'Roboto Condensed', sans-serif", textAlign: "center", lineHeight: 1.15, overflowWrap: "anywhere" }}>{caption || name}</span>
+      {sub && <span style={{ fontSize: 10, color: tint, fontWeight: 700, letterSpacing: 0.3, textAlign: "center", lineHeight: 1.1 }}>{sub}</span>}
     </div>
   );
 }
 
-function BattlePreparation({ formationContent }) {
-  const groups = [
-    { title: "🛡️ Protection", color: "#f2b94b", items: [
-      "Activate your shield before 10:00 UTC. The opposing kingdom can zero your troops and resources before battle.",
-      "Recall gathering troops from resource tiles."
-    ] },
-    { title: "⚔️ Formations", color: "#67b5ff", items: [
-      "Save 3 rally join formations: Chenko, Amane, and Yeonwoo as first hero, one formation for each. Use 50/20/30 Infantry/Cavalry/Archers.",
-      "Save 1 garrison join formation with Gordon as first hero. Use 60/20/20 Infantry/Cavalry/Archers."
-    ] },
-    { title: "💪 Buffs", color: "#62d4c5", items: [
-      { heading: "All players:", details: ["Activate at least a +10% Troop Capacity buff."] },
-      { heading: "Rally leaders:", details: ["Activate all +20% buffs. Attack / Lethality and Defense / Health buffs only boost rally stats if the leader has them activated. Joiners’ combat buffs do not affect rally stats.", "Activate Pet Skills."] }
-    ] }
-  ];
-  return <section aria-label="Battle Preparation" style={{marginBottom:20, fontFamily:"Arial, sans-serif"}}>
-    <h2 style={{fontSize:20, fontWeight:700, color:C.accent, margin:"0 0 6px"}}>Battle Preparation</h2>
-    <p style={{fontSize:12,color:C.textDim,margin:"0 0 12px"}}>Before battle, work through the checklist below.</p>
-    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit, minmax(min(240px, 100%), 1fr))",gap:12}}>
-      {groups.map(group => <div key={group.title} style={{background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.10)",borderRadius:12,padding:14}}>
-        <h3 style={{fontSize:15,fontWeight:700,color:group.color,margin:"0 0 10px"}}>{group.title}</h3>
-        <ul style={{listStyle:"none",margin:0,padding:0}}>{group.items.map(item => <li key={typeof item === "string" ? item : item.heading} style={{display:"flex",gap:9,alignItems:"flex-start",fontSize:12,lineHeight:1.6,color:C.text,marginBottom:10}}>
-          <span aria-hidden="true" style={{display:"block",width:14,height:14,boxSizing:"border-box",border:`1.5px solid ${group.color}`,borderRadius:2,flexShrink:0,marginTop:3}} />
-          <div>{typeof item === "string" ? item : <><strong>{item.heading}</strong><ul style={{margin:"5px 0 0",paddingLeft:17}}>{item.details.map(detail => <li key={detail} style={{marginBottom:6}}>{detail}</li>)}</ul></>}</div>
+function TroopRatio({ ratioKey, size = "md", dimZero = true }) {
+  const r = GUIDE_RATIOS[ratioKey];
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0,1fr))", gap: 6 }} aria-label={`${r.inf}% Infantry, ${r.cav}% Cavalry, ${r.arc}% Archers`}>
+      {TROOP_ORDER.map(t => {
+        const tt = TROOP_TYPES_GUIDE[t];
+        const zero = r[t] === 0 && dimZero;
+        return (
+          <div key={t} style={{ textAlign: "center", background: zero ? "rgba(255,255,255,0.02)" : `${tt.color}14`, border: `1px solid ${zero ? "rgba(255,255,255,0.06)" : tt.color + "33"}`, borderRadius: 10, padding: size === "sm" ? "4px 2px" : "6px 4px" }}>
+            <div className={`bg4-ratio-num${size === "lg" ? " lg" : ""}`} style={{ fontFamily: "'Bebas Neue', sans-serif", lineHeight: 1, color: zero ? C.textDim : tt.color, letterSpacing: 1, ...(size === "sm" ? { fontSize: 22 } : {}) }}>
+              {r[t]}<span style={{ fontSize: "0.5em", marginLeft: 1 }}>%</span>
+            </div>
+            <div style={{ fontSize: 10, color: zero ? C.textDim : C.text, marginTop: 2, whiteSpace: "nowrap" }}><span aria-hidden="true">{tt.icon} </span>{size === "sm" ? <><span className="bg4-long">{tt.label}</span><span className="bg4-short">{tt.short}</span></> : tt.label}</div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function SkillHero({ name, size = 56 }) {
+  const sk = JOINER_SKILLS[name];
+  return (
+    <div title={sk ? `${name}: ${sk.skill} (Lv5) ${sk.stat}` : name} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 1, minWidth: 0 }}>
+      <HeroPortrait name={name} size={size} />
+      {sk && <span style={{ marginTop: 2, fontSize: 12, fontWeight: 700, fontFamily: "'Roboto Condensed', sans-serif", letterSpacing: 0.3, color: C.gold, background: "rgba(251,191,36,0.12)", border: "1px solid rgba(251,191,36,0.30)", borderRadius: 999, padding: "1px 8px", textAlign: "center", lineHeight: 1.35, whiteSpace: "nowrap" }}>{sk.stat}</span>}
+      {sk && <span className="notranslate" translate="no" style={{ marginTop: 1, fontSize: 10, fontFamily: "'Roboto Condensed', sans-serif", color: C.textDim, textAlign: "center", lineHeight: 1.2, whiteSpace: "nowrap" }}>{sk.skill}</span>}
+    </div>
+  );
+}
+
+function KeyInstruction({ text, color }) {
+  return (
+    <div style={{ display: "flex", gap: 8, alignItems: "flex-start", background: `${color}18`, border: `1px solid ${color}55`, borderRadius: 10, padding: "8px 10px" }}>
+      <span aria-hidden="true" style={{ fontSize: 14, lineHeight: 1.3 }}>⚠️</span>
+      <div style={{ fontSize: 12, fontWeight: 700, color: C.text, lineHeight: 1.45 }}>{text}</div>
+    </div>
+  );
+}
+
+function FormationTile({ f }) {
+  return (
+    <div style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: 12, padding: 12, minWidth: 0, display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ fontSize: 14, fontWeight: 800, color: C.text, fontFamily: "'Roboto Condensed', sans-serif", textTransform: "uppercase", letterSpacing: 0.5 }}>{f.title}</span>
+        <span style={{ fontSize: 11, color: C.textDim, fontFamily: "'Roboto Condensed', sans-serif" }}>{f.heroes.length} formations · 1 per hero</span>
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: `repeat(${f.heroes.length}, minmax(0,1fr))`, gap: 8 }}>
+        {f.heroes.map(h => (
+          <div key={h.name} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 4, background: "rgba(255,255,255,0.03)", borderRadius: 10, padding: "8px 4px" }}>
+            {h.label && <span style={{ fontSize: 11, fontWeight: 700, color: C.textDim, textTransform: "uppercase", letterSpacing: 0.8, fontFamily: "'Roboto Condensed', sans-serif" }}>{h.label}</span>}
+            <SkillHero name={h.name} />
+          </div>
+        ))}
+      </div>
+      <div style={{ marginTop: "auto" }}><TroopRatio ratioKey={f.ratio} size="sm" /></div>
+      <div className={f.note ? undefined : "bg4-note-empty"} style={{ fontSize: 11, color: C.gold, fontWeight: 700, textAlign: "center", minHeight: 15 }}>{f.note || "\u00a0"}</div>
+    </div>
+  );
+}
+
+const GUIDE_CARD = { background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.10)", borderRadius: 12, padding: 14, minWidth: 0 };
+
+function GuideHeading({ title, sub }) {
+  return <div>
+    <h2 style={{ fontSize: 20, fontWeight: 700, color: C.accent, margin: "0 0 4px", fontFamily: "Arial, sans-serif" }}>{title}</h2>
+    {sub && <p style={{ fontSize: 12, color: C.textDim, margin: 0 }}>{sub}</p>}
+  </div>;
+}
+
+function BattlePreparation() {
+  const Check = ({ color }) => <span aria-hidden="true" style={{ display: "block", width: 14, height: 14, boxSizing: "border-box", border: `1.5px solid ${color}`, borderRadius: 2, flexShrink: 0, marginTop: 3 }} />;
+  const item = { display: "flex", gap: 9, alignItems: "flex-start", fontSize: 13, lineHeight: 1.55, color: C.text, marginBottom: 8 };
+  return <section aria-label="Battle Preparation" style={{ display: "flex", flexDirection: "column", gap: 12, fontFamily: "Arial, sans-serif" }}>
+    <GuideHeading title="Battle Preparation" sub="Before battle, work through this checklist." />
+    <div className="bg4-split">
+      <div style={GUIDE_CARD}>
+        <h3 style={{ fontSize: 15, fontWeight: 700, color: "#f2b94b", margin: "0 0 10px" }}>🛡️ Protection</h3>
+        <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>{BATTLE_PREP.protection.map(t => <li key={t} style={item}><Check color="#f2b94b" />{t}</li>)}</ul>
+      </div>
+      <div style={GUIDE_CARD}>
+        <h3 style={{ fontSize: 15, fontWeight: 700, color: "#62d4c5", margin: "0 0 10px" }}>💪 Buffs</h3>
+        <ul style={{ listStyle: "none", margin: 0, padding: 0 }}>{BATTLE_PREP.buffs.map(b => <li key={b.heading} style={item}><Check color="#62d4c5" />
+          <div><strong>{b.heading}</strong><ul style={{ margin: "4px 0 0", paddingLeft: 17 }}>{b.details.map(d => <li key={d} style={{ marginBottom: 4 }}>{d}</li>)}</ul></div>
         </li>)}</ul>
-        {group.title === "⚔️ Formations" && formationContent}
-      </div>)}
+        <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5, borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 8 }}>ℹ️ {BATTLE_PREP.buffsNote}</div>
+      </div>
     </div>
   </section>;
 }
 
+function FormationSaves({ editMode }) {
+  return <section aria-label="Formations to save" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+    <GuideHeading title="Formations to Save Ahead of Time" sub="Save one formation for each hero below. Only your first hero's first skill counts when you join." />
+    {editMode && <p style={{ fontSize: 11, color: C.green, margin: 0 }}>Editing: tap a hero square to upload a PNG (square images look best). ✕ removes it.</p>}
+    <div className="bg4-forms">{BATTLE_PREP.formations.map(f => <FormationTile key={f.title} f={f} />)}</div>
+    <div style={{ fontSize: 12, color: C.textDim, lineHeight: 1.5 }}>{BATTLE_PREP.formationsNote}</div>
+    <KeyInstruction text={BATTLE_PREP.formationsReminder} color="#67b5ff" />
+  </section>;
+}
 
-function BattleGuide() {
-  const [guideImages, setGuideImages] = useState({ joinRally: [null,null,null], garrison: [null,null,null] });
+// Sub-tabs of the Battle tab, in the order players use them.
+function BattleGuide({ editMode = false }) {
+  const [portraitStore, setPortraitStore] = useState({});
+  const [legacyImages, setLegacyImages] = useState({});
 
   useEffect(() => {
-    const handler = snap => {
-      const data = snap.val();
-      if (data) setGuideImages({ joinRally: data.joinRally || [null,null,null], garrison: data.garrison || [null,null,null] });
-    };
-    db.ref("guideImages").on("value", handler);
-    return () => db.ref("guideImages").off("value", handler);
+    const onPortraits = snap => setPortraitStore(snap.val() || {});
+    const onLegacy = snap => setLegacyImages(snap.val() || {});
+    db.ref("heroPortraits").on("value", onPortraits);
+    db.ref("guideImages").on("value", onLegacy);
+    return () => { db.ref("heroPortraits").off("value", onPortraits); db.ref("guideImages").off("value", onLegacy); };
   }, []);
 
-  function uploadImage(sectionKey, idx, file) {
-    if (!file || !file.type.startsWith("image/")) return;
+  // One portrait per hero. heroPortraits/<Name> wins; false means an editor removed it.
+  const portraits = useMemo(() => {
+    const out = {};
+    Object.entries(LEGACY_PORTRAIT_SLOTS).forEach(([section, names]) => {
+      const slots = legacyImages[section] || [];
+      names.forEach((n, i) => { if (slots[i] && !out[n]) out[n] = slots[i]; });
+    });
+    Object.entries(portraitStore).forEach(([n, img]) => { if (img) out[n] = img; else delete out[n]; });
+    return out;
+  }, [portraitStore, legacyImages]);
+
+  function upload(name, file) {
+    if (!editMode || !file || !file.type.startsWith("image/")) return;
     const reader = new FileReader();
     reader.onload = e => {
       const img = new Image();
       img.onload = () => {
-        const SIZE = 220;
+        const SIZE = 256;
         const canvas = document.createElement("canvas");
         canvas.width = SIZE; canvas.height = SIZE;
         const ctx = canvas.getContext("2d");
         const min = Math.min(img.width, img.height);
         ctx.drawImage(img, (img.width - min) / 2, (img.height - min) / 2, min, min, 0, 0, SIZE, SIZE);
-        const b64 = canvas.toDataURL("image/jpeg", 0.78);
-        setGuideImages(prev => {
-          const updated = { ...prev, [sectionKey]: [...(prev[sectionKey] || [null,null,null])] };
-          updated[sectionKey][idx] = b64;
-          db.ref("guideImages").set(updated);
-          return updated;
-        });
+        // PNG/WebP keep their transparency; photos stay small as JPEG.
+        const keepAlpha = file.type === "image/png" || file.type === "image/webp";
+        db.ref(`heroPortraits/${name}`).set(keepAlpha ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.85));
       };
       img.src = e.target.result;
     };
     reader.readAsDataURL(file);
   }
-
-  function removeImage(sectionKey, idx) {
-    setGuideImages(prev => {
-      const updated = { ...prev, [sectionKey]: [...(prev[sectionKey] || [null,null,null])] };
-      updated[sectionKey][idx] = null;
-      db.ref("guideImages").set(updated);
-      return updated;
-    });
-  }
-
-  const sections = [
-    {
-      key: "joinRally",
-      title: "Join Rally", subtitle: "1st Hero", color: C.blue,
-      heroes: ["Chenko", "Amane", "Yeonwoo"],
-      heroColors: ["#c084fc", "#f87171", "#60a5fa"],
-      ratio: "50 – 20 – 30", troops: "Infantry  /  Cavalry  /  Archers",
-    },
-    {
-      key: "garrison",
-      title: "Garrison Support", subtitle: "1st Hero", color: C.green,
-      heroes: ["Gordon"],
-      heroColors: ["#fbbf24"],
-      ratio: "60 – 20 – 20", troops: "Infantry  /  Cavalry  /  Archers",
-    },
-  ];
+  function remove(name) { if (editMode) db.ref(`heroPortraits/${name}`).set(false); }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <BattlePreparation formationContent={<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))", gap: 12 }}>
-      {sections.map(s => {
-        const sImgs = guideImages[s.key] || [null, null, null];
-        return (
-          <div key={s.title} style={{
-            background: "rgba(255,255,255,0.05)",
-            backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)",
-            border: `1px solid ${s.color}33`,
-            borderRadius: 14, padding: "14px 16px",
-            boxShadow: "0 4px 24px rgba(0,0,0,0.2), inset 0 1px 0 rgba(255,255,255,0.08)",
-          }}>
-            <div style={{ textAlign: "center", marginBottom: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 800, color: s.color, fontFamily: "'Roboto Condensed', sans-serif", letterSpacing: 0.5, textTransform: "uppercase" }}>{s.title}</div>
-              <div style={{ fontSize: 10, color: C.textDim, marginTop: 2 }}>{s.subtitle}</div>
-            </div>
-            <div style={{ display: "flex", justifyContent: "center", gap: 10, marginBottom: 12 }}>
-              {s.heroes.map((h, i) => (
-                <HeroSlot
-                  key={h}
-                  image={sImgs[i]}
-                  color={s.heroColors[i]}
-                  name={h}
-                  onUpload={file => uploadImage(s.key, i, file)}
-                  onRemove={() => removeImage(s.key, i)}
-                />
-              ))}
-            </div>
-            <div style={{ textAlign: "center", background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "8px 10px" }}>
-              <div style={{ fontSize: 16, fontWeight: 800, color: C.text, fontFamily: "'Bebas Neue', sans-serif", letterSpacing: 2, marginBottom: 3 }}>{s.ratio}</div>
-              <div style={{ fontSize: 9, color: C.textDim, letterSpacing: 1 }}>{s.troops}</div>
-            </div>
-          </div>
-        );
-      })}
-      </div>} />
-
-      {/* ── KvK Strategy Guide ── */}
-      <div style={{
-        background: "rgba(255,255,255,0.04)",
-        backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)",
-        border: "1px solid rgba(255,255,255,0.10)",
-        borderRadius: 14, padding: "18px 20px",
-        boxShadow: "0 4px 24px rgba(0,0,0,0.2), inset 0 1px 0 rgba(255,255,255,0.06)",
-      }}>
-        {/* Title */}
-        <div style={{ marginBottom: 14, borderBottom: "1px solid rgba(255,255,255,0.08)", paddingBottom: 12 }}>
-          <div style={{ fontFamily: "'Bebas Neue',sans-serif", fontSize: 20, color: C.accent, letterSpacing: 2, marginBottom: 2 }}>KvK Castle Rally Strategy</div>
-          <div style={{ fontSize: 10, color: C.textDim, letterSpacing: 1, textTransform: "uppercase", fontFamily: "'Roboto Condensed',sans-serif" }}>KvK Mechanics</div>
-        </div>
-
-        {/* Overall Strategy */}
-        <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 9, fontWeight: 800, color: C.accent, letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 8 }}>Overall Strategy</div>
-          {[
-            { badge: "KNG", color: C.gold,  label: "Assault Squad",         desc: "Launch 3–4 synchronized rallies to remove the enemy from the castle." },
-            { badge: "MKP", color: C.green, label: "Castle Garrison Squad",  desc: "Follow directly behind KNG, take control, and reinforce the castle." },
-            { badge: "KNG", color: "#ff8040", label: "Counter-Rally Squad", desc: "Prepare counter-rallies whenever the enemy launches against the castle." },
-          ].map(r => (
-            <div key={r.label} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 7 }}>
-              <span style={{ fontSize: 9, fontWeight: 800, color: r.color, background: r.color + "22", border: `1px solid ${r.color}44`, borderRadius: 4, padding: "1px 6px", lineHeight: 1.5, flexShrink: 0, marginTop: 1 }}>{r.badge}</span>
-              <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5 }}>
-                <span style={{ color: C.text, fontWeight: 700 }}>{r.label} — </span>{r.desc}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Opening */}
-        <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 9, fontWeight: 800, color: "#20d0d0", letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 8 }}>Opening — 12:00:00 UTC</div>
-          <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.6, marginBottom: 8 }}>
-            Garrison Squad solo rushes Castle to achieve first castle occupation.
-          </div>
-          {[
-            { color: C.green,   prefix: "If Successful:",   desc: "Assault Squad prepares to launch synchronized counter rally once the opposing Kingdom starts Castle Rally." },
-            { color: "#ff8040", prefix: "If Unsuccessful:", desc: "Assault Squad launches synchronized rallies at 12:01:00 UTC. Garrison Squad launches rally at 12:01:15." },
-          ].map(b => (
-            <div key={b.prefix} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 6, paddingLeft: 12, borderLeft: `2px solid ${b.color}44` }}>
-              <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5 }}>
-                <span style={{ color: b.color, fontWeight: 700 }}>{b.prefix} </span>{b.desc}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Rally Sequence */}
-        <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 9, fontWeight: 800, color: C.blue, letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 6 }}>Rally Sequence</div>
-          <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.6, marginBottom: 8 }}>
-            Assault Squad rallies should land in sequence with minimal gaps so the enemy cannot refill between attacks.
-          </div>
-          {[
-            { n: "1", color: "#ff8040", desc: "First rallies weaken the enemy garrison." },
-            { n: "2", color: C.gold,    desc: "Final rally clears or captures the castle." },
-            { n: "3", color: C.green,   desc: "Garrison Squad arrives immediately afterward." },
-          ].map(s => (
-            <div key={s.n} style={{ display: "flex", gap: 10, alignItems: "flex-start", marginBottom: 6 }}>
-              <div style={{ width: 20, height: 20, borderRadius: 6, background: s.color + "22", border: `1px solid ${s.color}55`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, fontWeight: 800, color: s.color, flexShrink: 0 }}>{s.n}</div>
-              <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5, paddingTop: 2 }}>{s.desc}</div>
-            </div>
-          ))}
-        </div>
-
-        {/* Garrison Support Squad */}
-        <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 9, fontWeight: 800, color: C.green, letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 6 }}>Garrison Support Squad</div>
-          <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.6, marginBottom: 8 }}>
-            Garrison Squad should prepare while WAR's rallies are traveling and enter the castle immediately after it is cleared. Once inside:
-          </div>
-          {[
-            "Continuously refill lost troops.",
-            "Prioritize strong defensive heroes and infantry.",
-            "Rotate damaged marches when instructed.",
-            "Increase reinforcement as soon as enemy rallies are launched.",
-          ].map(item => (
-            <div key={item} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 5 }}>
-              <div style={{ width: 5, height: 5, borderRadius: "50%", background: C.green, flexShrink: 0, marginTop: 5, boxShadow: `0 0 4px ${C.green}` }} />
-              <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5 }}>{item}</div>
-            </div>
-          ))}
-        </div>
-
-        {/* Trigger Events */}
-        <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 9, fontWeight: 800, color: C.red, letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 8 }}>Trigger Events</div>
-          {[
-            { color: C.red,     event: "Enemy controls castle",    action: "KNG begins synchronized assault rallies." },
-            { color: C.green,   event: "Castle is cleared",        action: "KNG sends the hold march immediately." },
-            { color: "#ff8040", event: "Enemy launches a rally",   action: "WAR prepares a counter-rally and KNG refills." },
-            { color: C.red,     event: "Castle is lost",           action: "Stop solo attacks, reset, and repeat the KNG assault → MKP hold sequence." },
-          ].map(t => (
-            <div key={t.event} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 7 }}>
-              <div style={{ width: 6, height: 6, borderRadius: "50%", background: t.color, flexShrink: 0, marginTop: 4, boxShadow: `0 0 4px ${t.color}` }} />
-              <div style={{ fontSize: 11, lineHeight: 1.5 }}>
-                <span style={{ color: t.color, fontWeight: 700 }}>{t.event}: </span>
-                <span style={{ color: C.textDim }}>{t.action}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* Footer */}
-        <div style={{ borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: 12, textAlign: "center" }}>
-          <span style={{ fontSize: 12, fontWeight: 800, color: C.gold, fontFamily: "'Roboto Condensed',sans-serif", letterSpacing: 0.5 }}>KNG clears and counters. </span>
-          <span style={{ fontSize: 12, fontWeight: 800, color: C.green, fontFamily: "'Roboto Condensed',sans-serif", letterSpacing: 0.5 }}>MKP captures and holds.</span>
-        </div>
+    <HeroPortraitContext.Provider value={{ portraits, editMode, upload, remove }}>
+      <style>{BATTLE_GUIDE_CSS}</style>
+      <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+        <BattlePreparation />
+        <FormationSaves editMode={editMode} />
       </div>
-    </div>
+    </HeroPortraitContext.Provider>
   );
 }
 
@@ -3089,7 +3085,7 @@ function App() {
         {/* ── Map ── */}
         {tab === "map" && (
           <div>
-            <div style={{ marginBottom: 16 }}><BattleGuide /></div>
+            <div style={{ marginBottom: 24 }}><BattleGuide editMode={editMode} /></div>
             <div style={{ marginBottom: isMobile ? 10 : 16 }}>
               <div style={{ fontFamily: "'Bebas Neue'", fontSize: isMobile ? 20 : 24, color: C.accent, letterSpacing: 3, marginBottom: 4 }}>KVK BATTLE MAP</div>
               {!isMobile && <div style={{ fontSize: 12, color: C.textDim }}>Click any gray tile to assign a member or mark an enemy. Changes sync live to all users.</div>}
