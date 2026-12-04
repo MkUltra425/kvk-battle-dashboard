@@ -717,7 +717,11 @@ const MEMBER_POWER_LABELS = { single_hero: "Single Hero", hero_total: "Hero Tota
 const formatMemberPower = value => value === null || value === undefined ? "—" : new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(Number(value));
 const fullMemberPower = value => value === null || value === undefined ? "Unavailable" : Number(value).toLocaleString("en-US");
 const RALLY_WEIGHTS = { gov_gear: 0.325, gov_charm: 0.325, single_hero: 0.15, research_power: 0.15, pet_power: 0.05 };
-const RALLY_SCORE_INFO = "Estimated equipment/research index, not damage or win probability. Gear 32.5%, charms 32.5%, single hero 15%, research 15%, pets 5%. Percentiles use fixed included Kingdom 1884 top-100 boards, not the entire kingdom. Research includes noncombat research; three-hero lineup, widgets, buffs and rally troops are not measured. Partial scores count available categories only, with unavailable categories contributing no score points. Actual missing power is unknown, not zero; partial scores can understate strength and are not directly comparable to complete scores.";
+const RALLY_SCORE_INFO = "Estimated equipment/research index, not damage or win probability. Gear 32.5%, charms 32.5%, single hero 15%, research 15%, pets 5%. Percentiles use the latest saved Kingdom 1884 top-100 boards (jeabslist when pulled), not the entire kingdom. Research includes noncombat research; three-hero lineup, widgets, buffs and rally troops are not measured. Partial scores count available categories only, with unavailable categories contributing no score points. Actual missing power is unknown, not zero; partial scores can understate strength and are not directly comparable to complete scores.";
+// Reference boards for Rally Score percentiles: the latest boards saved by "Pull from jeabslist", else the bundled snapshot.
+let _powerBoards = MEMBER_POWER_SNAPSHOT.boards;
+const JEABSLIST_BOARDS = { single_hero: 7, hero_total: 8, hero_no_equip: 12, hero_equip: 13, gov_gear: 14, gov_charm: 15, pet_power: 16, research_power: 11 };
+const JEABSLIST_TOKEN_KEY = "jeabslistApiToken";
 function rallyScoreCoverage(member) {
   return Object.keys(RALLY_WEIGHTS).filter(field => {
     const raw = member[field];
@@ -732,7 +736,7 @@ function rallyScore(member) {
     if (raw === null || raw === undefined || String(raw).trim() === "") continue;
     const value = Number(String(raw).replace(/,/g, ""));
     if (!Number.isFinite(value)) continue;
-    const values = MEMBER_POWER_SNAPSHOT.boards[field].rows.map(row => Number(row.score)).filter(Number.isFinite);
+    const values = (_powerBoards[field] || MEMBER_POWER_SNAPSHOT.boards[field]).rows.map(row => Number(row.score)).filter(Number.isFinite);
     if (!values.length) continue;
     const less = values.filter(v => v < value).length, equal = values.filter(v => v === value).length;
     score += weight * 100 * (less + equal / 2) / values.length;
@@ -2162,6 +2166,9 @@ function App() {
   const [tab, setTab]               = useState("map");
   const [powerSyncing, setPowerSyncing] = useState(false);
   const [powerSyncMsg, setPowerSyncMsg] = useState("");
+  const [powerBoards, setPowerBoards] = useState(null);
+  const [jeabsTokenOpen, setJeabsTokenOpen] = useState(false);
+  const [jeabsTokenInput, setJeabsTokenInput] = useState("");
   const [memberFilters, setMemberFilters] = useState({});
   const setMemberFilter = (field, values) => setMemberFilters(previous => ({ ...previous, [field]: values }));
   const [sortKey, setSortKey]       = useState("name");
@@ -2180,6 +2187,7 @@ function App() {
   _allianceColorMap = Object.fromEntries(alliances.map(a => [a.name, a.color]));
   _teamColorMap = Object.fromEntries(teams.map(t => [t.name, t.color]));
   _kvkAllianceColorMap = Object.fromEntries(kvkAlliances.map(a => [a.name, a.color]));
+  _powerBoards = powerBoards?.boards && MEMBER_POWER_FIELDS.every(f => Array.isArray(powerBoards.boards[f]?.rows) && powerBoards.boards[f].rows.length) ? powerBoards.boards : MEMBER_POWER_SNAPSHOT.boards;
 
   // ── Firebase listeners ─────────────────────────────────────────────────
   useEffect(() => {
@@ -2218,12 +2226,16 @@ function App() {
     };
     db.ref("kvkAlliances").on("value", kvkAlliancesHandler);
 
+    const powerBoardsHandler = snap => setPowerBoards(snap.val());
+    db.ref("powerBoards").on("value", powerBoardsHandler);
+
     return () => {
       db.ref("members").off("value", membersHandler);
       db.ref("assignments").off("value", assignmentsHandler);
       db.ref("alliances").off("value", alliancesHandler);
       db.ref("teams").off("value", teamsHandler);
       db.ref("kvkAlliances").off("value", kvkAlliancesHandler);
+      db.ref("powerBoards").off("value", powerBoardsHandler);
     };
   }, []);
 
@@ -2474,6 +2486,57 @@ function App() {
       setPowerSyncMsg(`Loaded ${matched} values from Mightpulse snapshot fetched ${new Date(MEMBER_POWER_SNAPSHOT.fetched_at).toLocaleString()}. Source boards may be older; — means unavailable in the top 100.`);
     } catch (e) { setPowerSyncMsg(`Snapshot could not be saved: ${e.message}`); }
     finally { setPowerSyncing(false); }
+  }
+
+  async function pullJeabslistPower(tokenOverride) {
+    if (!requireEdit() || powerSyncing) return;
+    let token = (tokenOverride || "").trim();
+    try { if (!token) token = localStorage.getItem(JEABSLIST_TOKEN_KEY) || ""; } catch (e) {}
+    if (!token) { setJeabsTokenOpen(true); return; }
+    try { localStorage.setItem(JEABSLIST_TOKEN_KEY, token); } catch (e) {}
+    setJeabsTokenOpen(false); setJeabsTokenInput("");
+    setPowerSyncing(true);
+    try {
+      const boards = {};
+      let fetchedAt = null;
+      for (const field of MEMBER_POWER_FIELDS) {
+        setPowerSyncMsg(`Pulling ${MEMBER_POWER_LABELS[field]} from jeabslist… (${Object.keys(boards).length + 1}/${MEMBER_POWER_FIELDS.length})`);
+        const response = await fetch(`https://jeabslist.com/api/v1/kingdoms/1884/leaderboards/${JEABSLIST_BOARDS[field]}`, { headers: { Authorization: "Bearer " + token }, cache: "no-store" });
+        if (response.status === 401) {
+          try { localStorage.removeItem(JEABSLIST_TOKEN_KEY); } catch (e) {}
+          throw new Error("jeabslist did not accept the API token. Tap the button again to enter it.");
+        }
+        if (response.status === 402) throw new Error("This jeabslist token needs the Premium plan for kingdom boards.");
+        if (response.status === 429) throw new Error(`jeabslist rate limit reached. Try again in ${response.headers.get("Retry-After") || "a few"} seconds.`);
+        if (!response.ok) throw new Error(`jeabslist returned an error (${response.status}) for ${MEMBER_POWER_LABELS[field]}.`);
+        const data = await response.json();
+        const rows = (data.entries || []).filter(e => e && /^\d{6,12}$/.test(String(e.player_id || "")) && Number.isFinite(Number(e.score)) && Number(e.score) >= 0)
+          .map(e => ({ governor_id: String(e.player_id), score: Number(e.score) }));
+        if (!rows.length) throw new Error(`jeabslist returned an empty ${MEMBER_POWER_LABELS[field]} board.`);
+        boards[field] = { label: data.label || MEMBER_POWER_LABELS[field], fetched_at: data.fetched_at || null, rows };
+        if (data.fetched_at && (!fetchedAt || data.fetched_at < fetchedAt)) fetchedAt = data.fetched_at;
+      }
+      const pulledAt = new Date().toISOString();
+      const updates = { powerBoards: { source: "jeabslist", fetched_at: fetchedAt || pulledAt, pulled_at: pulledAt, boards } };
+      let matched = 0, players = 0;
+      for (const m of members) {
+        const id = m.governorId || (/^\d{7,10}$/.test(String(m.id)) ? m.id : null);
+        if (!id) continue;
+        let any = false;
+        for (const field of MEMBER_POWER_FIELDS) {
+          const row = boards[field].rows.find(r => r.governor_id === String(id));
+          updates[`members/${m.id}/${field}`] = row ? row.score : null;
+          if (row) { matched++; any = true; }
+        }
+        if (any) players++;
+        updates[`members/${m.id}/powerSource`] = "jeabslist";
+        updates[`members/${m.id}/powerUpdatedAt`] = fetchedAt || pulledAt;
+      }
+      await db.ref().update(updates);
+      setPowerSyncMsg(`Pulled from jeabslist: ${matched} power values for ${players} members. Boards fetched ${new Date(fetchedAt || pulledAt).toLocaleString()}. — means outside the Kingdom 1884 top 100 for that category.`);
+    } catch (e) {
+      setPowerSyncMsg((e.message === "Failed to fetch" ? "Could not reach jeabslist. Check your connection and retry." : e.message) + " Nothing was saved.");
+    } finally { setPowerSyncing(false); }
   }
 
   async function refreshMemberPower() {
@@ -2755,6 +2818,7 @@ function App() {
             <div style={{ display: "flex", gap: 10, alignItems: "flex-start", marginBottom: 16, flexWrap: "wrap" }}>
               <AddMemberButton onAdd={addMember} alliances={alliances} />
               <button onClick={loadPowerSnapshot} disabled={powerSyncing} title={`Fetched ${MEMBER_POWER_SNAPSHOT.fetched_at}`} style={{ ...btnSt, padding: "7px 16px", color: C.green, fontWeight: 700 }}>Load Power Snapshot</button>
+              <button onClick={() => pullJeabslistPower()} disabled={powerSyncing} title="Pull the latest Kingdom 1884 power boards from jeabslist" style={{ ...btnSt, padding: "7px 16px", color: C.gold, fontWeight: 700 }}>{powerSyncing ? "Pulling…" : "⇩ Pull from jeabslist"}</button>
               <button onClick={refreshMemberPower} disabled={powerSyncing} style={{ ...btnSt, padding: "7px 16px", color: C.blue, fontWeight: 700 }}>{powerSyncing ? "Refreshing Power…" : "↻ Refresh Power"}</button>
               <CsvUploadButton onImport={importMembers} />
               <AllianceManager alliances={alliances} onAdd={addAlliance} onRemove={removeAlliance} onColorChange={updateAllianceColor} />
@@ -2770,6 +2834,13 @@ function App() {
               </button>
             </div>
             )}
+            {editMode && jeabsTokenOpen && <form onSubmit={e => { e.preventDefault(); if (jeabsTokenInput.trim()) pullJeabslistPower(jeabsTokenInput); }} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10, padding: "10px 12px", borderRadius: 8, background: "rgba(251,191,36,0.08)", border: `1px solid ${C.gold}44` }}>
+              <span style={{ fontSize: 12, color: C.text }}>jeabslist API token</span>
+              <input type="password" autoComplete="off" spellCheck={false} value={jeabsTokenInput} onChange={e => setJeabsTokenInput(e.target.value)} placeholder="jp_…" style={{ ...inputSt, flex: "1 1 220px", minWidth: 0 }} />
+              <button type="submit" disabled={!jeabsTokenInput.trim()} style={{ ...btnSt, padding: "7px 14px", color: C.gold, fontWeight: 700 }}>Save &amp; Pull</button>
+              <button type="button" onClick={() => { setJeabsTokenOpen(false); setJeabsTokenInput(""); }} style={{ ...btnSt, padding: "7px 14px" }}>Cancel</button>
+              <span style={{ flexBasis: "100%", fontSize: 11, color: C.textDim }}>Saved only in this browser. Never stored in the dashboard or the database.</span>
+            </form>}
             {editMode && powerSyncMsg && <div role="status" style={{ marginBottom: 10, fontSize: 12, color: C.textDim }}>{powerSyncMsg}</div>}
             {editMode && syncMsg && (
               <div style={{ marginBottom: 10, padding: "8px 14px", borderRadius: 8, fontSize: 11, fontWeight: 600, background: syncMsg.ok ? `${C.green}18` : `${C.gold}18`, border: `1px solid ${syncMsg.ok ? C.green : C.gold}44`, color: syncMsg.ok ? C.green : C.gold }}>
