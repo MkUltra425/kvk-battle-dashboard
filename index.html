@@ -952,16 +952,20 @@ function HeroSlot({ image, color, name, onUpload, onRemove }) {
 function BattlePreparation({ formationContent }) {
   const groups = [
     { title: "🛡️ Protection", color: "#f2b94b", items: [
-      "Activate your shield before 10:00 UTC. The opposing kingdom can zero your troops and resources before battle.",
-      "Recall gathering troops from resource tiles."
+      "Activate your shield before 10:00 UTC. The opposing kingdom can zero your troops and resources before battle. Joining a castle or turret rally drops your shield.",
+      "Recall gathering troops from resource tiles.",
+      "Empty your infirmary before battle. If it overflows, 30% of the overflow is lost for good."
     ] },
     { title: "⚔️ Formations", color: "#67b5ff", items: [
-      "Save 3 rally join formations: Chenko, Amane, and Yeonwoo as first hero, one formation for each. Use 50/20/30 Infantry/Cavalry/Archers.",
-      "Save 1 garrison join formation with Gordon as first hero. Use 60/20/20 Infantry/Cavalry/Archers."
+      "Save rally join formations with Chenko, Yeonwoo, Amane, Margot or Hilde as first hero, one formation for each. Only your first hero's first skill counts, and only the 4 highest skill levels in the rally are used, so lead with your highest-level one. Use 50/20/30 unless the rally lead calls a different ratio.",
+      "Save 1 garrison join formation with Saul as first hero (or Hilde / Gordon / Howard / Quinn / Fahd / Eric if assigned). Use 60/20/20, or 60/40/0 when the garrison lead calls it.",
+      "Heroes 2 and 3 only add troop capacity. Use your highest-level spare heroes there.",
+      "No good joiner hero? Join with an empty first slot so you don't take a skill seat. Never put Howard, Gordon, Jabel, Diana or Jaeger first on an attack rally."
     ] },
     { title: "💪 Buffs", color: "#62d4c5", items: [
-      { heading: "All players:", details: ["Activate at least a +10% Troop Capacity buff."] },
-      { heading: "Rally leaders:", details: ["Activate all +20% buffs. Attack / Lethality and Defense / Health buffs only boost rally stats if the leader has them activated. Joiners’ combat buffs do not affect rally stats.", "Activate Pet Skills."] }
+      { heading: "All players:", details: ["Activate at least a +10% Troop Capacity buff.", "Joiners: skip combat buffs, pet skills and gear swaps. They do nothing in someone else's rally or garrison."] },
+      { heading: "Rally leaders:", details: ["Activate all +20% buffs. Attack / Lethality and Defense / Health buffs only boost rally stats if the leader has them activated. Joiners’ combat buffs do not affect rally stats.", "Activate Pet Skills."] },
+      { heading: "Garrison lead:", details: ["The member with the highest stat bonuses becomes the garrison's stat source automatically, using their buffs and heroes. That player activates Defense / Health buffs and Pet Skills."] }
     ] }
   ];
   return <section aria-label="Battle Preparation" style={{marginBottom:20, fontFamily:"Arial, sans-serif"}}>
@@ -982,12 +986,15 @@ function BattlePreparation({ formationContent }) {
 
 
 function BattleGuide() {
-  const [guideImages, setGuideImages] = useState({ joinRally: [null,null,null], garrison: [null,null,null] });
+  // Firebase may return image slots as an array or a sparse object; normalize to a fixed-length array.
+  const GUIDE_SLOTS = 6;
+  const toSlots = v => Array.from({ length: GUIDE_SLOTS }, (_, i) => (v && v[i]) || null);
+  const [guideImages, setGuideImages] = useState({ joinRally: toSlots(), garrison: toSlots() });
 
   useEffect(() => {
     const handler = snap => {
       const data = snap.val();
-      if (data) setGuideImages({ joinRally: data.joinRally || [null,null,null], garrison: data.garrison || [null,null,null] });
+      if (data) setGuideImages({ joinRally: toSlots(data.joinRally), garrison: toSlots(data.garrison) });
     };
     db.ref("guideImages").on("value", handler);
     return () => db.ref("guideImages").off("value", handler);
@@ -1007,7 +1014,7 @@ function BattleGuide() {
         ctx.drawImage(img, (img.width - min) / 2, (img.height - min) / 2, min, min, 0, 0, SIZE, SIZE);
         const b64 = canvas.toDataURL("image/jpeg", 0.78);
         setGuideImages(prev => {
-          const updated = { ...prev, [sectionKey]: [...(prev[sectionKey] || [null,null,null])] };
+          const updated = { ...prev, [sectionKey]: toSlots(prev[sectionKey]) };
           updated[sectionKey][idx] = b64;
           db.ref("guideImages").set(updated);
           return updated;
@@ -1020,7 +1027,7 @@ function BattleGuide() {
 
   function removeImage(sectionKey, idx) {
     setGuideImages(prev => {
-      const updated = { ...prev, [sectionKey]: [...(prev[sectionKey] || [null,null,null])] };
+      const updated = { ...prev, [sectionKey]: toSlots(prev[sectionKey]) };
       updated[sectionKey][idx] = null;
       db.ref("guideImages").set(updated);
       return updated;
@@ -1031,16 +1038,27 @@ function BattleGuide() {
     {
       key: "joinRally",
       title: "Join Rally", subtitle: "1st Hero", color: C.blue,
-      heroes: ["Chenko", "Amane", "Yeonwoo"],
-      heroColors: ["#c084fc", "#f87171", "#60a5fa"],
+      // img = stored image slot index (kept stable so uploaded pictures stay with the right hero)
+      heroes: [
+        { name: "Chenko",  color: "#c084fc", img: 0 },
+        { name: "Yeonwoo", color: "#60a5fa", img: 2 },
+        { name: "Amane",   color: "#f87171", img: 1 },
+        { name: "Margot",  color: "#f472b6", img: 3 },
+        { name: "Hilde",   color: "#34d399", img: 4 },
+      ],
       ratio: "50 – 20 – 30", troops: "Infantry  /  Cavalry  /  Archers",
+      note: "Or the ratio the rally lead calls",
     },
     {
       key: "garrison",
       title: "Garrison Support", subtitle: "1st Hero", color: C.green,
-      heroes: ["Gordon"],
-      heroColors: ["#fbbf24"],
+      heroes: [
+        { name: "Saul",   color: "#a78bfa", img: 1 },
+        { name: "Hilde",  color: "#34d399", img: 2 },
+        { name: "Gordon", color: "#fbbf24", img: 0 },
+      ],
       ratio: "60 – 20 – 20", troops: "Infantry  /  Cavalry  /  Archers",
+      note: "60 – 40 – 0 when the garrison lead calls it",
     },
   ];
 
@@ -1048,7 +1066,7 @@ function BattleGuide() {
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <BattlePreparation formationContent={<div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(240px, 100%), 1fr))", gap: 12 }}>
       {sections.map(s => {
-        const sImgs = guideImages[s.key] || [null, null, null];
+        const sImgs = guideImages[s.key] || toSlots();
         return (
           <div key={s.title} style={{
             background: "rgba(255,255,255,0.05)",
@@ -1061,21 +1079,22 @@ function BattleGuide() {
               <div style={{ fontSize: 13, fontWeight: 800, color: s.color, fontFamily: "'Roboto Condensed', sans-serif", letterSpacing: 0.5, textTransform: "uppercase" }}>{s.title}</div>
               <div style={{ fontSize: 10, color: C.textDim, marginTop: 2 }}>{s.subtitle}</div>
             </div>
-            <div style={{ display: "flex", justifyContent: "center", gap: 10, marginBottom: 12 }}>
-              {s.heroes.map((h, i) => (
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 10, marginBottom: 12 }}>
+              {s.heroes.map(h => (
                 <HeroSlot
-                  key={h}
-                  image={sImgs[i]}
-                  color={s.heroColors[i]}
-                  name={h}
-                  onUpload={file => uploadImage(s.key, i, file)}
-                  onRemove={() => removeImage(s.key, i)}
+                  key={h.name}
+                  image={sImgs[h.img]}
+                  color={h.color}
+                  name={h.name}
+                  onUpload={file => uploadImage(s.key, h.img, file)}
+                  onRemove={() => removeImage(s.key, h.img)}
                 />
               ))}
             </div>
             <div style={{ textAlign: "center", background: "rgba(255,255,255,0.04)", borderRadius: 8, padding: "8px 10px" }}>
               <div style={{ fontSize: 16, fontWeight: 800, color: C.text, fontFamily: "'Bebas Neue', sans-serif", letterSpacing: 2, marginBottom: 3 }}>{s.ratio}</div>
               <div style={{ fontSize: 9, color: C.textDim, letterSpacing: 1 }}>{s.troops}</div>
+              {s.note && <div style={{ fontSize: 9, color: C.textDim, marginTop: 4, fontStyle: "italic" }}>{s.note}</div>}
             </div>
           </div>
         );
@@ -1147,6 +1166,55 @@ function BattleGuide() {
               <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5, paddingTop: 2 }}>{s.desc}</div>
             </div>
           ))}
+          <div style={{ marginTop: 8 }} />
+          {[
+            "Rallies land within 1–5 seconds of each other on the UTC call. If the gap is more than 5 seconds, cancel and redo.",
+            "Rally captains compare march times before launching and route around the Relic, which slows marches near it.",
+            "Rally leads: Amadeus (or Alcar) / Petra / Rosa at 50/20/30. Use Marlin until Rosa is around 4★ with her widget.",
+            "Put the strongest lead on the main rally. The first rally drains, so a lethality-heavy lead is fine there.",
+          ].map(item => (
+            <div key={item} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 5 }}>
+              <div style={{ width: 5, height: 5, borderRadius: "50%", background: C.blue, flexShrink: 0, marginTop: 5, boxShadow: `0 0 4px ${C.blue}` }} />
+              <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5 }}>{item}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Counter Ratios */}
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 9, fontWeight: 800, color: C.gold, letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 6 }}>Counter Ratios — Scout First</div>
+          <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.6, marginBottom: 8 }}>
+            Default attack is 50/20/30. Scout the garrison before each push and re-scout after a swap, then the rally lead calls the ratio. Joiners match it.
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: "4px 12px", fontSize: 11, background: "rgba(255,255,255,0.03)", borderRadius: 8, padding: "8px 10px" }}>
+            {[
+              ["Infantry-heavy garrison", "30 / 20 / 50"],
+              ["Cavalry-heavy garrison", "60 / 10 / 30"],
+              ["Archer-heavy garrison", "30 / 50 / 20"],
+              ["60/40/0 garrison (Alcar / Margot)", "50 / 0 / 50 + stacked rallies"],
+            ].map(([k, v]) => (
+              <React.Fragment key={k}>
+                <span style={{ color: C.textDim }}>{k}</span>
+                <span style={{ color: C.text, fontWeight: 700, textAlign: "right", whiteSpace: "nowrap" }}>{v}</span>
+              </React.Fragment>
+            ))}
+          </div>
+        </div>
+
+        {/* Turrets */}
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 9, fontWeight: 800, color: "#20d0d0", letterSpacing: 1.5, fontFamily: "'Roboto Condensed',sans-serif", textTransform: "uppercase", marginBottom: 6 }}>Turrets First</div>
+          {[
+            "Put our 2nd and 3rd strongest players on turrets before the castle push. Rally the castle once we hold 2 or more.",
+            "Each enemy turret hits our castle troops for about 2% per volley. It fires every 4 minutes, speeding up to every minute the longer it is held. Retaking a turret resets that clock.",
+            "Turrets we hold don't fire on us and give our castle squads +8% / 12% / 15% / 20% Lethality for 1 / 2 / 3 / 4 turrets.",
+            "When the enemy holds 3–4 turrets, land counter-rallies right after a turret volley.",
+          ].map(item => (
+            <div key={item} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 5 }}>
+              <div style={{ width: 5, height: 5, borderRadius: "50%", background: "#20d0d0", flexShrink: 0, marginTop: 5, boxShadow: `0 0 4px ${"#20d0d0"}` }} />
+              <div style={{ fontSize: 11, color: C.textDim, lineHeight: 1.5 }}>{item}</div>
+            </div>
+          ))}
         </div>
 
         {/* Garrison Support Squad */}
@@ -1156,8 +1224,11 @@ function BattleGuide() {
             Garrison Squad should prepare while WAR's rallies are traveling and enter the castle immediately after it is cleared. Once inside:
           </div>
           {[
-            "Continuously refill lost troops.",
-            "Prioritize strong defensive heroes and infantry.",
+            "Refill to max right after capture and after every hit.",
+            "Garrison lead: Alcar / Margot / Saul at 60/40/0 if their widgets are built and cavalry is strong. Otherwise use the best defensive trio at 60/20/20.",
+            "The member with the highest stat bonuses becomes the garrison lead automatically. Attack leads must not reinforce with attack heroes unless asked.",
+            "Refill with no heroes unless you're assigned a joiner seat. A high-level attack skill can take one of the 4 garrison skill seats.",
+            "R4/R5: keep the highest-capacity player at the top of the list, and use Make Rally Leader, then switch back, to drop a bad joiner out of the skill seats.",
             "Rotate damaged marches when instructed.",
             "Increase reinforcement as soon as enemy rallies are launched.",
           ].map(item => (
@@ -1176,6 +1247,7 @@ function BattleGuide() {
             { color: C.green,   event: "Castle is cleared",        action: "KNG sends the hold march immediately." },
             { color: "#ff8040", event: "Enemy launches a rally",   action: "WAR prepares a counter-rally and KNG refills." },
             { color: C.red,     event: "Castle is lost",           action: "Stop solo attacks, reset, and repeat the KNG assault → MKP hold sequence." },
+            { color: C.gold,    event: "Infirmary filling up",     action: "Batch heal with the slider at about 30 minutes plus alliance help. Use speedups only when the infirmary is close to full." },
           ].map(t => (
             <div key={t.event} style={{ display: "flex", gap: 8, alignItems: "flex-start", marginBottom: 7 }}>
               <div style={{ width: 6, height: 6, borderRadius: "50%", background: t.color, flexShrink: 0, marginTop: 4, boxShadow: `0 0 4px ${t.color}` }} />
