@@ -671,7 +671,7 @@ function MemberRow({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
         </span>
       </td>
       <td style={td}>
-        <select className="cell-edit" style={{ color: roleColor(m.role), fontWeight: 700 }} value={m.role} onChange={e => f("role", e.target.value)}>
+        <select className="cell-edit" style={{ color: roleColor(m.role), fontWeight: 700, minWidth: 128 }} value={m.role} onChange={e => f("role", e.target.value)}>
           {ROLES.map(r => <option key={r} value={r}>{r === "" ? "—" : r}</option>)}
         </select>
       </td>
@@ -686,7 +686,8 @@ function MemberRow({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
           {kvkAlliances.map(a => <option key={a.name} value={a.name} style={{ color: a.color }}>{a.name}</option>)}
         </select>
       </td>
-      <td style={{ ...td, fontVariantNumeric: "tabular-nums" }}><RallyScoreDetails m={m} /></td>
+      <td style={{ ...td, textAlign: "center" }}><RallyScoreValue m={m} /></td>
+      {RALLY_POWER_COLUMNS.map(([field]) => <td key={field} style={{ ...td, textAlign: "center", padding: "8px 4px" }}><PowerCell m={m} field={field} /></td>)}
       <td style={td}>
         <button onClick={() => onDelete(m.id)} style={{ ...btnSt, background: C.redDim, color: C.red, padding: "3px 10px" }}>✕</button>
       </td>
@@ -935,6 +936,31 @@ function RallyPowerBar({ m }) {
     {active && ReactDOM.createPortal(<div ref={tooltipRef} role="tooltip" style={{ position: "fixed", left: active.left, top: active.top, width: 220, boxSizing: "border-box", zIndex: 10000, padding: "8px 10px", borderRadius: 7, background: "#19202e", border: `1px solid ${RALLY_POWER_COLORS[active.field]}`, color: C.text, fontSize: 12, fontFamily: "'Roboto Condensed',sans-serif", boxShadow: "0 4px 16px #0008", pointerEvents: pinned ? "auto" : "none" }}>{MEMBER_POWER_LABELS[active.field]}: <strong>{active.value.toLocaleString("en-US")}</strong></div>, document.body)}
   </>;
 }
+// Per-category power, drawn on a shared scale per category (the top value on the saved Kingdom 1884 board),
+// so bars are comparable down a column.
+const RALLY_POWER_COLUMNS = [["gov_gear", "Gov Gear"], ["gov_charm", "Charms"], ["single_hero", "Hero"], ["research_power", "Research"], ["pet_power", "Pets"]];
+const powerValue = raw => { if (raw === null || raw === undefined || String(raw).trim() === "") return null; const v = Number(String(raw).replace(/,/g, "")); return Number.isFinite(v) && v >= 0 ? v : null; };
+const powerBoardMax = field => Math.max(0, ...((_powerBoards[field] || MEMBER_POWER_SNAPSHOT.boards[field])?.rows || []).map(r => Number(r.score)).filter(Number.isFinite));
+function powerPercentile(field, value) {
+  const values = ((_powerBoards[field] || MEMBER_POWER_SNAPSHOT.boards[field])?.rows || []).map(r => Number(r.score)).filter(Number.isFinite);
+  if (!values.length) return null;
+  return Math.round(100 * (values.filter(v => v < value).length + values.filter(v => v === value).length / 2) / values.length);
+}
+function PowerCell({ m, field, width = 62 }) {
+  const value = powerValue(m[field]);
+  if (value === null) return <span title={`${MEMBER_POWER_LABELS[field]}: outside the Kingdom 1884 top 100`} style={{ color: C.textDim }}>—</span>;
+  const max = powerBoardMax(field) || value;
+  const pct = Math.max(2, Math.min(100, value / max * 100));
+  const pctile = powerPercentile(field, value);
+  return <span title={`${MEMBER_POWER_LABELS[field]}: ${value.toLocaleString("en-US")}${pctile !== null ? ` · ${pctile}th percentile of the top 100` : ""}`} style={{ display: "inline-flex", flexDirection: "column", alignItems: "stretch", gap: 3, width, verticalAlign: "middle" }}>
+    <span style={{ color: C.text, fontWeight: 700, fontSize: 12, fontVariantNumeric: "tabular-nums", textAlign: "right" }}>{formatMemberPower(value)}</span>
+    <span style={{ height: 5, borderRadius: 3, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}><span style={{ display: "block", height: "100%", width: `${pct}%`, borderRadius: 3, background: RALLY_POWER_COLORS[field] }} /></span>
+  </span>;
+}
+function RallyScoreValue({ m }) {
+  const score = rallyScore(m);
+  return <span style={{ color: score === null ? C.textDim : C.gold, fontWeight: 700, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{score === null ? "—" : `${score.toFixed(1)} / 100`}</span>;
+}
 function RallyScoreDetails({ m }) {
   const score = rallyScore(m);
   return <span style={{ display: "inline-grid", gridTemplateColumns: "85px 130px", alignItems: "center", gap: 10, verticalAlign: "middle" }}>
@@ -1023,7 +1049,10 @@ function MemberCard({ m, alliances, teams, kvkAlliances, onUpdate, onDelete }) {
       </div>
 
       {/* Expanded edit form */}
-      <div style={{ padding: "4px 10px 10px", fontSize: 12 }}><span style={{ color: C.textDim }}>Rally Score (est.) </span><RallyScoreDetails m={m} /></div>
+      <div style={{ padding: "4px 10px 10px", fontSize: 12 }}><span style={{ color: C.textDim }}>Rally Score (est.) </span><RallyScoreValue m={m} />
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 8, marginTop: 6 }}>
+          {RALLY_POWER_COLUMNS.map(([field, label]) => <div key={field} style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}><span style={{ fontSize: 10, color: C.textDim, whiteSpace: "nowrap" }}>{label}</span><PowerCell m={m} field={field} width="100%" /></div>)}
+        </div></div>
       {expanded && (
         <div style={{ padding: "0 10px 10px", borderTop: "1px solid rgba(255,255,255,0.07)" }}>
           <div style={{ paddingTop: 8, marginBottom: 8 }}>
@@ -2848,7 +2877,7 @@ function App() {
     return av < bv ? -sortDir : av > bv ? sortDir : 0;
   });
 
-  function toggleSort(k) { if (sortKey === k) setSortDir(d => -d); else { setSortKey(k); setSortDir(1); } }
+  function toggleSort(k) { if (sortKey === k) setSortDir(d => -d); else { setSortKey(k); setSortDir(MEMBER_POWER_FIELDS.includes(k) || k === "rallyScore" ? -1 : 1); } }
   const thSt = { padding: "10px 10px", fontSize: 10, color: C.textDim, textAlign: "left", borderBottom: `1px solid ${C.panelBorder}`, cursor: "pointer", textTransform: "uppercase", letterSpacing: 1.2, userSelect: "none", whiteSpace: "nowrap", fontFamily: "'Roboto Condensed','Arial Narrow',sans-serif", fontWeight: 700 };
 
   // ── Loading screen ─────────────────────────────────────────────────────
@@ -3040,8 +3069,8 @@ function App() {
               <table style={{ width: "100%", borderCollapse: "collapse", background: C.panel, borderRadius: 10 }}>
                 <thead>
                   <tr style={{ background: "#0a1820" }}>
-                    {[["name","Name"],["alliance","Alliance"],["tc","TC Level"],["available","Availability"],["role","Role"],["primaryTarget","Primary Target"],["kvkAlliance","KvK Alliance"],["rallyScore","Rally Score (est.)"],[null,""]].map(([k, label]) => (
-                      <th key={label} style={{ ...thSt, position: "sticky", top: 0, background: "#0a1820", zIndex: k === "name" ? 12 : 10, left: k === "name" ? 0 : undefined, minWidth: k === "name" ? 210 : undefined, boxShadow: "0 1px 0 rgba(255,255,255,0.08)" }}><span style={{ display: "inline-flex", alignItems: "center", gap: 2 }}><span onClick={() => k && toggleSort(k)}>{label}{k && sortKey === k ? (sortDir === 1 ? " ↑" : " ↓") : ""}</span>{k && k !== "name" && k !== "rallyScore" && !MEMBER_POWER_FIELDS.includes(k) && <MemberColumnFilter field={k} label={label} members={members} selected={memberFilters[k]} onChange={values => setMemberFilter(k, values)} />}</span></th>
+                    {[["name","Name"],["alliance","Alliance"],["tc","TC Level"],["available","Availability"],["role","Role"],["primaryTarget","Primary Target"],["kvkAlliance","KvK Alliance"],["rallyScore","Rally Score"],...RALLY_POWER_COLUMNS,[null,""]].map(([k, label]) => (
+                      <th key={label} title={k === "rallyScore" ? "Estimated rally strength, 0-100" : undefined} style={{ ...thSt, ...(MEMBER_POWER_FIELDS.includes(k) ? { paddingLeft: 6, paddingRight: 6, letterSpacing: 0.5 } : {}), position: "sticky", top: 0, background: "#0a1820", zIndex: k === "name" ? 12 : 10, left: k === "name" ? 0 : undefined, minWidth: k === "name" ? 210 : undefined, boxShadow: "0 1px 0 rgba(255,255,255,0.08)" }}><span style={{ display: "inline-flex", alignItems: "center", gap: 2 }}><span onClick={() => k && toggleSort(k)} style={MEMBER_POWER_FIELDS.includes(k) ? { display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" } : undefined}>{MEMBER_POWER_FIELDS.includes(k) && <span style={{ width: 8, height: 8, borderRadius: 2, background: RALLY_POWER_COLORS[k], flexShrink: 0 }} />}{label}{k && sortKey === k ? (sortDir === 1 ? " ↑" : " ↓") : ""}</span>{k && k !== "name" && k !== "rallyScore" && !MEMBER_POWER_FIELDS.includes(k) && <MemberColumnFilter field={k} label={label} members={members} selected={memberFilters[k]} onChange={values => setMemberFilter(k, values)} />}</span></th>
                     ))}
                   </tr>
                 </thead>
@@ -3049,7 +3078,7 @@ function App() {
                   {filtered.map(m => (
                     <MemberRow key={m.id} m={m} alliances={alliances} teams={teams} kvkAlliances={kvkAlliances} onUpdate={updateMember} onDelete={deleteMember} />
                   ))}
-                  {!filtered.length && <tr><td colSpan={9} style={{ padding: 40, textAlign: "center", color: C.textDim }}>No members match filters</td></tr>}
+                  {!filtered.length && <tr><td colSpan={14} style={{ padding: 40, textAlign: "center", color: C.textDim }}>No members match filters</td></tr>}
                 </tbody>
               </table>
             </div>
